@@ -1,0 +1,207 @@
+# Formal Verification (TLA+ PoC)
+
+This document records the TLA+ proof of concept from #699. The PoC modeled
+the Worker lifecycle, the issue lock, and preemption, then used the TLC model
+checker to look for concurrency bugs that bats-core scenario tests cannot reach.
+
+It adds no runtime behavior. Its outputs are the specs under
+[`spec/tla/`](../spec/tla/), the findings below, and the issues they
+produced.
+
+## Why model checking
+
+bats tests run the scenarios someone thought of. Most cekernel failures come
+from **interleavings**: the Orchestrator, Workers, signals, crash detection,
+and cleanup all act on shared files (`worker-*.state`, `*.signal`, the issue
+lock) without a common lock. TLC explores every reachable state of a small,
+bounded model. That includes interleavings nobody wrote a test for.
+
+The PoC found three bugs that were outside the hypotheses we formed by
+reading the code: #701 paths ②–④, #703, and #704.
+
+## Running the specs
+
+The PoC used `tla2tools.jar` from the
+[tlaplus v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
+(TLC 2.19) on Java 21.
+
+```bash
+cd spec/tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC \
+  -workers 1 -metadir /tmp/tlc-states -config <Config>.cfg <Module>
+```
+
+Pass `-metadir` so that TLC's `states/` directory stays out of the
+repository. Every config finishes in a few seconds.
+
+| Module | Config | Models | Expected result | Distinct states |
+|---|---|---|---|---|
+| `IssueLock` | `IssueLock.cfg` | current lock, no lock at start | **violation** (`MutualExclusion`, #701 ③) | 56 |
+| `IssueLock` | `IssueLockStale.cfg` | current lock, stale lock at start | **violation** (`MutualExclusion`, #701 ①④) | 238 |
+| `IssueLockFixed` | `IssueLockFixed.cfg` | symlink lock (#701 candidate) | holds | 27 |
+| `IssueLockFixed` | `IssueLockFixedStale.cfg` | same, stale lock at start | holds | 118 |
+| `WorkerLifecycle` | `WorkerLifecycle.cfg` | current, headless, worktree removed | **violation** (`NoResurrection`) | 194 |
+| `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | current, dialog approvable, `KEEP_WORKTREE=true` | **violation** (#703) | 205 |
+| `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
+| `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
+| `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
+
+The models are small: two acquirers or Workers (three for the lock fix),
+two issues, and `MaxChildren = 1`. Small bounds find most interleaving bugs.
+They do not prove correctness at larger sizes.
+
+## Modeling assumptions
+
+These hold for every slice unless a slice says otherwise.
+
+| Assumption | Basis | Consequence if false |
+|---|---|---|
+| A single Orchestrator runs its scripts **sequentially** | Bash tool calls run sequentially ([agent-loop docs](https://code.claude.com/docs/en/agent-sdk/agent-loop.md), and observed directly). `spawn-orchestrator.sh` sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. Whether that env var reaches the session is **unverified** (#702) | Hypotheses A and H (concurrent `spawn.sh` in one session) become reachable |
+| Different Orchestrators (sessions) run concurrently | `/dispatch`, `/cron`, and manual `/orchestrate` can overlap | Used by the lock model, since the lock is global per repo × issue |
+| One filesystem operation is one atomic step where a race was suspected | Lock (`mkdir`, `cat`, `rm`, `rmdir`, `>` split into truncate + write), `watch.sh` re-read/write, Worker state write (check + `mv`) | Coarser steps hide races. The `NoResurrection` violation in `WorkerLifecycle.cfg` only appeared after the Worker write was split into two steps |
+| Windows of a few milliseconds between two writes by the same script are excluded when they race an LLM step that takes seconds | Hypothesis G (`spawn.sh` READY overwriting a Worker RUNNING) | Recorded as a modeling artifact, not a bug |
+| `claude stop` may fail | `cleanup-worktree.sh` calls `backend_kill_worker ... \|\| true` | Required for #703's slot overflow and the resurrection paths |
+| A blocked session can be approved by a human | `claude attach` is the documented way to answer a background session's permission prompt ([agent-view docs](https://code.claude.com/docs/en/agent-view.md)) | `CanUnblock` constant. #703 depends on it |
+| Grace periods race freely with Worker phase boundaries | Grace is wall-clock (120 s). Phases take minutes | Either may come first. #704 depends on it |
+| Weak fairness for the Orchestrator, each Worker, and issue arrival (liveness only) | Without fairness, "nobody acts" is itself a liveness violation | Crash and blocked are excluded from the liveness slice, because they defeat progress under any fairness |
+| LLM protocol steps that `orchestrator.md` leaves unspecified are nondeterministic | How to handle `cancelled` caused by TERM; retry or escalate after a failed `--resume` | Both branches are explored |
+| Holder values (session tokens) are never reused | Applies to the #701 symlink fix | PID holders (`$$`) carry a theoretical reuse risk for a short time |
+
+## Spec ↔ script mapping
+
+### Slice 1: issue lock (`IssueLock.tla`, `IssueLockFixed.tla`)
+
+| Action | Script |
+|---|---|
+| `Mkdir1`, `Mkdir2` | `issue-lock.sh` L85, L99 (`mkdir "$lock_dir"`) |
+| `Truncate`, `Fill` | L86, L100 (`echo "$$" > pid`: open(O_TRUNC), then write(2)) |
+| `CheckPid` / `ReadPid` | L92 (`-f pid`) / L94 (`cat pid`) |
+| `Verdict` | L95 (`_issue_lock_holder_alive`). An empty holder counts as dead (L58-60) |
+| `RmPid`, `Rmdir` | L97, L98 |
+| Fixed: `Ln1`, `Read`, `Guard`, `Recheck`, `Rm`, `Ln2`, `UpdateAndExit` | Proposed design in #701: `ln -s` lock, `mkdir lock.reap.H` guard, `readlink` re-check, `mv -f` holder update |
+
+### Slice 2: state file and slots (`WorkerLifecycle.tla`)
+
+| Action | Script |
+|---|---|
+| `Spawn` | `spawn.sh` L72-93 (slot count), L173 NEW, L341 READY, folded into one step |
+| `WorkerIntend` + `WorkerCommit` | `phase-transition.sh` → `worker_state_write` (tmp + `mv`), and `notify-complete.sh` L29 |
+| `WorkerBlock` / `WorkerUnblock` | permission dialog / `claude attach` approval |
+| `Watch` | `watch.sh` L124-127 (state poll), L153-212 (verdict) |
+| `Reread` + `WriteTerminated` | `watch.sh` L168-176 (blocked), L218-226 (crashed) |
+| `Timeout` | `watch.sh` timeout → `orchestrator.md` TERM → grace → `health-check.sh` → `--force` |
+| `Kill` / `Reap` | `cleanup-worktree.sh` L44-47 / L65-98 |
+| `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |
+
+### Slice 3: preemption (`Preemption.tla`)
+
+| Action | Script / protocol |
+|---|---|
+| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L44-53) |
+| `WorkerFinish` | `notify-complete.sh merged`. No signal check |
+| `SpawnFresh` / `Resume` | `spawn.sh` (L100-105 acquire; L335-338 `issue_lock_update_pid`, then rollback via `trap ERR`) |
+| `Preempt`, `GraceAfterSuspend`, `GraceAfterTerm` | `orchestrator.md` Preemption: `send-signal.sh` (overwrites), `sleep`, `health-check.sh`, `cleanup-worktree.sh --force` |
+| `Complete` | `orchestrator.md` result dispatch (`merged` / `cancelled` → Suspended Issues List) |
+
+## Findings and triage
+
+Hypotheses A–J came from reading the code before modeling. #701 paths ②–④,
+#703, and #704 were found by TLC alone.
+
+| # | Finding | Verdict | Evidence | Issue |
+|---|---|---|---|---|
+| D | `--resume` after SUSPEND always rolls back: `cancelled` releases the lock, and `issue_lock_update_pid` then fails | **Bug** | bats repro; TLC liveness (`SuspendedEventuallyResumes`) | #700 |
+| B / #701 ① | Stale-lock reclaim TOCTOU: two acquirers both succeed | **Bug** | bats repro (delay injection); TLC | #701 |
+| #701 ② | `-f` passes, then `cat` reads `""`. An empty holder counts as dead, so the lock is stolen | **Bug** | TLC | #701 |
+| #701 ③ | Live lock stolen during `>` truncate. No stale lock is needed | **Bug** (µs window) | TLC | #701 |
+| #701 ④ | `echo > pid` fails but `issue_lock_acquire` returns 0 (errexit is off inside `if !`) | **Bug** | TLC; bash | #701 |
+| #703 | Blocked session approved via `claude attach` overwrites `TERMINATED:blocked`. With a failed stop and `KEEP_WORKTREE`, it resurrects its state file and exceeds `MaxChildren` | **Bug** | TLC; agent-view docs | #703 |
+| (slice 2) | In-flight state write lands after a forced cleanup whose stop failed (headless) | **Bug** (rare: needs stop failure and a ms window) | TLC | #703 (fixed by (c)) |
+| J / #704 | Preemption victim that does not reach a phase boundary within 2 × grace is force-killed and silently dropped | **Bug** (likely the common case) | TLC | #704 |
+| #702 | `orchestrator.md` recommends `run_in_background` while background tasks are disabled; env delivery unverified | **Doc / config inconsistency** | Code reading | #702 |
+| I | Concurrent `git worktree add -b` from two sessions collides on `.git/config` lock | Real, noisy failure (rollback + exit 1). No duplication | bats repro | Recorded only |
+| A | `spawn.sh` slot guard is check-then-act | **Unreachable** under the sequential-Orchestrator assumption | bats repro of the guard bypass | Depends on #702 |
+| H | Rollback `rmdir LOG_DIR` removes a concurrent spawn's log dir | **Unreachable** (same assumption) | bats repro | Depends on #702 |
+| E (crash) | `watch.sh` overwrites `merged` with `crashed` | **Unreachable**: `notify-complete.sh` writes before the session exits | TLC (holds) | — |
+| F | Surviving Worker recreates its state file after cleanup | Reachable only through #703's paths | TLC | #703 |
+| C | Empty `BACKEND_HANDLE` leaves the holder as `spawn.sh`'s `$$` | **Unreachable** today: the handle file is written at spawn; capture falls back to the short ID | Code reading | — |
+| G | `spawn.sh` READY overwrites a Worker's RUNNING | **Modeling artifact** (ms window vs. LLM startup) | Code reading | — |
+
+### Candidate fixes checked with TLC
+
+| Issue | Candidate | Result |
+|---|---|---|
+| #700 | `--resume` acquires the lock if it is absent | `SuspendedEventuallyResumes` holds |
+| #701 | Symlink lock + per-holder reap guard + re-read | `MutualExclusion` and `LockNamesOwner` hold (2 and 3 acquirers, with and without a stale lock). Removing the re-read or the guard brings back a violation |
+| #703 | (b) stop before recording `TERMINATED:blocked` + (c) escalate when `claude stop` fails | All four properties hold. (a), (b), and (c) alone each fail. (a) fails on its own check-then-write race |
+| #704 | — | Not modeled yet |
+
+## Method notes
+
+**A passing check proves nothing until reachability is confirmed.** Two of
+the PoC's "no error" results were wrong at first:
+
+- `Preemption.tla` first gave each Worker run a single phase boundary. After
+  the victim reached RUNNING, no signal could ever be consumed, so
+  `SuspendedEventuallyResumes` held vacuously, even on the buggy model. A
+  probe invariant (`NeverSuspended`) showed that `suspended` was unreachable.
+- `WorkerLifecycle.cfg` reported no violation while Worker writes were a
+  single atomic step. Splitting a write into check + commit exposed the
+  resurrection path.
+
+Two further practices were used and should become routine:
+
+- **Probe invariants.** Before trusting a "holds" result, assert that each
+  interesting state is *never* reached (for example `NeverEscalated` or
+  `NeverBlockedRecorded`) and check that TLC refutes the assertion.
+- **Mutation checks.** Remove one element of a fix (the re-read, the guard)
+  and check that the violation comes back. This shows the property can detect
+  the failure at all.
+
+**Read every trace before filing it.** One slice 2 counterexample came from
+a modeling error: the timeout handler allowed a plain cleanup of a live
+Worker. Reading the trace against `orchestrator.md` caught it.
+
+## What TLC does not check
+
+TLC checks the model, not the scripts. A change to the scripts that leaves
+the spec untouched keeps TLC green. Model–code drift is the main cost of
+keeping these specs. Ways to reduce it, from cheapest to strongest:
+
+1. Run TLC when `spec/` changes (design regressions only).
+2. Use a path filter: when one of the mapped scripts changes, warn that the
+   spec may need an update.
+3. Trace validation: record real state, lock, and signal transitions (from
+   bats runs or `logs/worker-*.log`) and have TLC check that they are
+   behaviors of the spec.
+4. Turn counterexamples into bats repro tests (done here for D, B, A, H, and
+   I as scratch scripts, not committed).
+
+## CI decision: no-go for now, conditional go later
+
+**Do not add TLC to CI yet.** Six of the nine configs model the *current*
+implementation and are expected to fail, because they reproduce open bugs
+(#700, #701, #703, #704). Running them in CI would either always be red or
+need inverted "expect a violation" checks. Neither guards anything.
+
+**Revisit when the fixes land.** When #701 and #703 are merged, the
+`IssueLockFixed*` and `WorkerLifecycleFixed` configs describe the
+implementation. `PreemptionFix700` stays red until #704 is resolved as well
+as #700. At that point:
+
+- Run the configs that are expected to hold in CI, triggered by a path
+  filter on `spec/` and the mapped scripts (options 1 + 2 above).
+- Record this as an ADR. TLC checks are a new kind of verification outside
+  the "test executable scripts only" rule in [CLAUDE.md](../CLAUDE.md#testing).
+- Consider trace validation (option 3) as the next step if the specs prove
+  stable.
+
+Until then, run TLC locally using the steps above.
+
+## Out of scope / next slices
+
+- Priority queue and preemption beyond one victim and one urgent issue
+- `/cron` and `/at` schedulers
+- Backend differences beyond the `CanUnblock` abstraction
+- Reviewer subagent flow
+- Modeling the #704 candidate fixes
