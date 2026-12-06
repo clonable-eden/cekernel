@@ -91,6 +91,7 @@ config/
 docs/
   adr/                     # Architecture Decision Records
   claude-code-constraints.md  # Claude Code platform constraints reference
+  formal-verification.md   # TLA+ PoC: modeling assumptions, findings, how to run TLC
   internals.md             # Logging, IPC, resource governance details
   tdd.md                   # Test-driven development guide
   unix-philosophy.md       # UNIX philosophy reference
@@ -178,6 +179,8 @@ skills/
     SKILL.md               # /setup skill — interactive runtime initialization
   unix-architect/
     SKILL.md               # /unix-architect skill — ADR authoring and review
+spec/
+  tla/                     # TLA+ specs + TLC configs (see docs/formal-verification.md)
 tests/
   ctl/*.bats               # Control script tests (orchctl, spawn-orchestrator)
   helpers/
