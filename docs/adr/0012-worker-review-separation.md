@@ -594,6 +594,39 @@ and must gate the `approved` notification on the Reviewer's actual verdict
 (orchestrator.md). The durable lesson — verify feasibility in both local and
 plugin modes — is recorded in CLAUDE.md (Design Decisions).
 
+### Amendment 6: `--resume` Acquires the Issue Lock (2026-12-07)
+
+The Decision above lists `cancelled` among the terminal statuses that
+release the issue lock. That is kept. But a SUSPENDed Worker also ends with
+`cancelled` (worker.md), and it is **not** terminal: the Orchestrator
+resumes it with `spawn-worker.sh --resume`. `spawn.sh` skipped lock
+acquisition on resume, assuming the lock was inherited from the previous
+Worker; `issue_lock_update_pid` then found no lock, `trap rollback ERR`
+fired, and every resume after SUSPEND killed the new Worker and deleted its
+state file (#700, found by the TLA+ PoC — `spec/tla/Preemption.tla`).
+
+**Decision**: `--resume` acquires the lock exactly like a fresh spawn.
+
+| Lock state at resume | Origin | Result |
+|---|---|---|
+| Absent | SUSPEND → `cancelled` released it | Acquired |
+| Held by an exited Worker token (`done`/not listed) | changes-requested, escalation "Resume" | Reclaimed as stale |
+| Held by a live holder | Another process owns the issue | Refused, exit 2; worktree untouched |
+
+`cancelled` semantics and `notify-complete.sh` are unchanged; the fix is
+local to `spawn.sh`. Alternatives rejected: branching `notify-complete.sh`
+on the `cancelled` detail string (fragile coupling to prose), and a new
+`suspended` status (wider protocol change across worker.md,
+orchestrator.md and this ADR, without a correctness gain over acquiring on
+resume). The live-holder refusal is a deliberate tightening — before this
+amendment, resume overwrote any holder.
+
+**Known gap (not addressed here)**: a lock "retained" across `ci-passed`
+or held during suspension names a Worker that has already exited, so any
+other Orchestrator can reclaim it as stale and fresh-spawn the issue,
+which runs `cleanup_stale_worktree` on the preserved worktree. Tracked in
+#706.
+
 ## Alternatives Considered
 
 ### Alternative: Human-Only Review
