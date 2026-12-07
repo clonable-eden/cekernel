@@ -159,7 +159,9 @@ rollback() {
   rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.priority"
   rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.type"
   rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.backend"
-  # Release issue lock (only for fresh spawn; resume mode inherits the lock)
+  # Release issue lock only for fresh spawn. A failed resume keeps it: the
+  # holder is this exited spawn.sh ($$), so a later spawn reclaims it as
+  # stale, and releasing would not protect the kept worktree any better.
   if [[ "${RESUME:-0}" -eq 0 && -n "${REPO_ROOT:-}" ]]; then
     issue_lock_release "$REPO_ROOT" "$ISSUE_NUMBER"
   fi
