@@ -296,3 +296,52 @@ commit_settings() {
   run bash -c "cd '${TMP}/repo' && CEKERNEL_MAX_ORCH_CHILDREN=3 bash '${SPAWN_SCRIPT}' --agent worker 44 main"
   assert_eq "spawn succeeds with terminated workers not counting" "0" "$status"
 }
+
+# ── --resume lock handling (#700) ──
+# A SUSPENDed Worker ends with notify-complete `cancelled`, which releases
+# the issue lock (ADR-0012: terminal status). --resume must therefore
+# acquire the lock itself instead of assuming it was inherited.
+
+# lock_pid_file — path of issue 42's lock holder file (may not exist)
+lock_pid_file() {
+  local lock_dir
+  lock_dir=$(find "${CEKERNEL_VAR_DIR}/locks" -type d -name 42.lock 2>/dev/null | head -1)
+  echo "${lock_dir:-${CEKERNEL_VAR_DIR}/locks/none/42.lock}/pid"
+}
+
+@test "spawn.sh --resume succeeds and re-acquires the lock after it was released (SUSPEND → cancelled)" {
+  run_spawn
+  assert_eq "fresh spawn exits 0" "0" "$status"
+  # notify-complete `cancelled` releases the lock (SUSPEND path)
+  rm -rf "$(dirname "$(lock_pid_file)")"
+
+  mock_claude_enqueue_short_id "cafef00d"
+  run_spawn --resume
+  assert_eq "resume exits 0" "0" "$status"
+  assert_file_exists "lock re-acquired" "$(lock_pid_file)"
+  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+}
+
+@test "spawn.sh --resume reclaims the lock from the exited previous Worker (changes-requested)" {
+  run_spawn
+  assert_eq "fresh spawn exits 0" "0" "$status"
+  # Lock still held by the previous Worker token ("deadbeef"), which is
+  # not listed by `claude agents` → verifiably dead → reclaimable.
+
+  mock_claude_enqueue_short_id "cafef00d"
+  run_spawn --resume
+  assert_eq "resume exits 0" "0" "$status"
+  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+}
+
+@test "spawn.sh --resume exits 2 when a live process holds the lock" {
+  run_spawn
+  assert_eq "fresh spawn exits 0" "0" "$status"
+  # Another live process owns the issue (numeric PID holder = this shell)
+  echo "$$" > "$(lock_pid_file)"
+
+  run_spawn --resume
+  assert_eq "resume refused with exit 2" "2" "$status"
+  assert_eq "lock holder unchanged" "$$" "$(cat "$(lock_pid_file)")"
+  assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
+}
