@@ -93,15 +93,13 @@ if [[ "$ACTIVE" -ge "$MAX_ORCH_CHILDREN" ]]; then
 fi
 
 # ── Issue Lock (duplicate process prevention) ──
-# In resume mode, the lock is already held by the previous process (e.g.,
-# Worker re-spawn after changes-requested or SUSPEND). Re-acquiring would
-# fail because the lock directory already exists. issue_lock_update_pid
-# (called later) transfers ownership to the new process.
-if [[ "$RESUME" -eq 0 ]]; then
-  if ! issue_lock_acquire "$REPO_ROOT" "$ISSUE_NUMBER"; then
-    echo "Error: issue #${ISSUE_NUMBER} is already being processed by another process." >&2
-    exit 2
-  fi
+# Resume acquires too: the lock may be gone (SUSPEND ends with `cancelled`,
+# which releases it — #700) or still held by the exited previous Worker
+# (changes-requested), which issue_lock_acquire reclaims as stale. A live
+# holder means another process owns the issue — refuse.
+if ! issue_lock_acquire "$REPO_ROOT" "$ISSUE_NUMBER"; then
+  echo "Error: issue #${ISSUE_NUMBER} is already being processed by another process." >&2
+  exit 2
 fi
 
 # ── Fetch issue info ──
