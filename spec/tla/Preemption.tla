@@ -19,6 +19,15 @@
 (*                       it races freely with the Worker's next phase      *)
 (*                       boundary (minutes), so either may come first.     *)
 (*                                                                         *)
+(*  Fix704               victim still alive after the SUSPEND grace:      *)
+(*                       re-check (process-status.sh), then               *)
+(*                       KEEP_WORKTREE cleanup: stop + free the slot,     *)
+(*                       keep worktree, add to the Suspended list. No     *)
+(*                       TERM, no --force. The re-check and the stop are  *)
+(*                       separate steps (the Worker may pass a boundary   *)
+(*                       in between). cancelled+TERM escalates. A stop    *)
+(*                       that fails is #703's (WorkerLifecycleFixed).     *)
+(*                                                                         *)
 (* Under-specified protocol steps (the LLM may do either):                 *)
 (*  - "cancelled" with TERM detail: SUSPEND handling, or terminal          *)
 (*  - after a failed --resume: retry, or escalate                          *)
@@ -30,7 +39,8 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     MaxChildren,    \* CEKERNEL_MAX_ORCH_CHILDREN
     Phases,         \* phase boundaries per Worker run (implement, PR, CI)
-    Fix700          \* TRUE: spawn.sh --resume acquires the lock if absent
+    Fix700,         \* TRUE: spawn.sh --resume acquires the lock if absent
+    Fix704          \* TRUE: keep a victim that did not suspend in time
 
 Issues == {1, 2}
 Victim == 1
@@ -48,7 +58,7 @@ VARIABLES
     ostat,      \* Orchestrator view: queued|running|suspended|done|
                 \*                    escalated|cancelled
     preempted,  \* at most one preemption per scheduling cycle
-    opc         \* Orchestrator: idle | graceS | graceT
+    opc         \* Orchestrator: idle | graceS | graceT | stopping
 
 vars == <<sf, res, ws, wph, wdone, sig, lock, arrived, ostat, preempted, opc>>
 
@@ -64,7 +74,7 @@ TypeOK ==
     /\ ostat \in [Issues -> {"queued", "running", "suspended", "done",
                              "escalated", "cancelled"}]
     /\ preempted \in BOOLEAN
-    /\ opc \in {"idle", "graceS", "graceT"}
+    /\ opc \in {"idle", "graceS", "graceT", "stopping"}
 
 Active == {i \in Issues : sf[i] \in {"READY", "RUNNING"}}
 
@@ -177,7 +187,10 @@ Complete(i) ==
          [] res[i] = "susp" ->     \* do NOT clean up a suspended Worker
               /\ ostat' = [ostat EXCEPT ![i] = "suspended"]
               /\ UNCHANGED <<sf, sig>>
-         [] res[i] = "term" ->     \* under-specified in orchestrator.md
+         [] res[i] = "term" /\ Fix704 ->   \* "Cancelled by TERM": escalate
+              /\ ostat' = [ostat EXCEPT ![i] = "escalated"]
+              /\ UNCHANGED <<sf, sig>>
+         [] res[i] = "term" /\ ~Fix704 ->  \* under-specified before #704
               \/ /\ ostat' = [ostat EXCEPT ![i] = "suspended"]
                  /\ UNCHANGED <<sf, sig>>
               \/ /\ Cleanup(i) /\ ostat' = [ostat EXCEPT ![i] = "cancelled"]
@@ -196,12 +209,16 @@ Preempt ==
 \* health-check.sh: a Worker that already notified is about to exit.
 StillWorking(i) == ws[i] = "alive" /\ ~wdone[i]
 
-\* sleep grace; health-check; still alive -> send-signal TERM
+\* sleep grace; health-check (+ process-status.sh re-check); still alive ->
+\* before #704: send-signal TERM; Fix704: go stop it, keeping the worktree.
 GraceAfterSuspend ==
     /\ opc = "graceS"
     /\ IF StillWorking(Victim)
-         THEN /\ sig' = [sig EXCEPT ![Victim] = "TERM"]   \* overwrites
-              /\ opc' = "graceT"
+         THEN IF Fix704
+                THEN /\ opc' = "stopping"
+                     /\ UNCHANGED sig
+                ELSE /\ sig' = [sig EXCEPT ![Victim] = "TERM"]   \* overwrites
+                     /\ opc' = "graceT"
          ELSE /\ opc' = "idle"
               /\ UNCHANGED sig
     /\ UNCHANGED <<sf, res, ws, wph, wdone, lock, arrived, ostat, preempted>>
@@ -218,13 +235,26 @@ GraceAfterTerm ==
     /\ opc' = "idle"
     /\ UNCHANGED <<res, wph, wdone, lock, arrived, preempted>>
 
+\* Fix704: CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh <victim>.
+\* Stops the session (confirmed, #703), removes the state and signal files
+\* (slot freed), keeps the worktree and the lock file (its holder is now
+\* dead; --resume reclaims it). The victim joins the Suspended list and is
+\* no longer watched. Runs whatever the Worker did since the re-check.
+StopVictim ==
+    /\ opc = "stopping"
+    /\ ws' = [ws EXCEPT ![Victim] = "exited"]
+    /\ Cleanup(Victim)
+    /\ ostat' = [ostat EXCEPT ![Victim] = "suspended"]
+    /\ opc' = "idle"
+    /\ UNCHANGED <<res, wph, wdone, lock, arrived, preempted>>
+
 -----------------------------------------------------------------------------
 
 Worker(i) == WorkerBoundary(i) \/ WorkerFinish(i) \/ WorkerExit(i)
 
 Orchestrator ==
     \/ \E i \in Issues : SpawnFresh(i) \/ Resume(i) \/ Complete(i)
-    \/ Preempt \/ GraceAfterSuspend \/ GraceAfterTerm
+    \/ Preempt \/ GraceAfterSuspend \/ GraceAfterTerm \/ StopVictim
 
 Next == ArriveUrgent \/ Orchestrator \/ \E i \in Issues : Worker(i)
 
