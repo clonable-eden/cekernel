@@ -36,7 +36,8 @@ Two authorities govern you. On conflict, **the target repository always wins**:
 3. **Determine startup mode**, checking in order:
    1. `.cekernel-task.md` contains `## Resume Reason: changes-requested` → read the marker, then **clear it** (`clear-resume-marker.sh "$PWD"` — prevents stale markers on later respawns). Read the PR review comments (`gh pr view <pr> --comments`), fix, push, and wait for CI
    2. `.cekernel-checkpoint.md` exists → SUSPEND resume: read it and continue from where the previous Worker left off
-   3. Neither → fresh start
+   3. Neither, but the worktree already holds work → **interrupted resume** (the previous Worker was stopped without a checkpoint, e.g. a preemption victim — #704). Work is: commits ahead of the base (`git log --oneline origin/<base>..HEAD`), uncommitted changes (`git status`), or an open PR for the branch (`gh pr list --head <branch>`). Inspect all three and continue from that state: keep the uncommitted changes, reuse the existing PR (never open a second one), and post a Resume Plan instead of an Execution Plan
+   4. None of the above → fresh start
 4. Read the issue from `.cekernel-task.md` (pre-extracted at spawn time; fall back to `gh issue view` if missing)
    - **Cross-repo**: if the frontmatter has a `repo:` field, pass `--repo <owner/repo>` to all issue-related `gh` commands (`gh issue view`, `gh issue comment`). PR commands still target the working repository
 5. Transition to Phase 0: `phase-transition.sh <issue> RUNNING "phase0:plan"`
