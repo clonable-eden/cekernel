@@ -55,7 +55,8 @@ source "$_BACKEND_FILE"
 # Stop the session for <issue>/<type>, then confirm it ended. Echoes:
 #   stopped    — verdict done|stopped|not-listed|missing after the stop
 #   survived   — verifiably still alive|blocked|stale-blocked after retries
-#   unverified — query-failed|unknown-value after retries
+#   unverified — any other report after retries (query-failed,
+#                unknown-value, or no output at all)
 # Always exits 0. The degradation policy is the caller's (ADR-0018): a
 # slot must not be freed while the session survives (#703).
 backend_stop_confirm() {
@@ -66,7 +67,7 @@ backend_stop_confirm() {
   for try in 1 2 3; do
     verdict=$(backend_worker_status "$issue" "$type" 2>/dev/null) || true
     case "$verdict" in
-      done|stopped|not-listed|missing|"") echo "stopped"; return 0 ;;
+      done|stopped|not-listed|missing) echo "stopped"; return 0 ;;
     esac
     [[ "$try" -lt 3 ]] && sleep 1
   done

@@ -599,3 +599,18 @@ teardown() {
   assert_match "state is not TERMINATED (slot still held)" "^RUNNING:" \
     "$(cat "${CEKERNEL_IPC_DIR}/worker-711.state")"
 }
+
+@test "watch escalates without recording TERMINATED when the stop of a blocked session cannot be verified" {
+  worker_state_write 712 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-712.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  # Every status query after the stop returns an unparseable report
+  mock_claude_enqueue_agents "not-json"
+
+  run bash "$WATCH_SCRIPT" 712
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_match "result is error (escalation)" '"result":"error"' "$output"
+  assert_match "state is not TERMINATED (slot still held)" "^RUNNING:" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-712.state")"
+}

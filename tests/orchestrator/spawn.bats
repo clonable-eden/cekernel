@@ -62,6 +62,15 @@ teardown() {
   rm -rf "$TMP"
 }
 
+# Issue 42's lock through the public API (ADR-0005 Amendment 2), keyed by
+# the repo root spawn.sh resolves (symlink-free path of the clone)
+lock_api() {
+  local fn="$1"; shift
+  bash -c "source '${CEKERNEL_DIR}/scripts/shared/issue-lock.sh'
+    ${fn} \"\$(git -C '${TMP}/repo' rev-parse --show-toplevel)\" 42 $*"
+}
+lock_holder() { lock_api issue_lock_holder || true; }
+
 # run_spawn [extra-flags...] — run spawn.sh for issue 42 against base main
 run_spawn() {
   run bash -c "cd '${TMP}/repo' && bash '${SPAWN_SCRIPT}' --agent worker $* 42 main"
@@ -167,11 +176,8 @@ run_spawn() {
 @test "spawn.sh updates the issue lock with the captured session token" {
   run_spawn
   assert_eq "spawn exits 0" "0" "$status"
-  local pid_file
-  pid_file=$(find "${CEKERNEL_VAR_DIR}/locks" -path "*/42.lock/pid" | head -1)
-  assert_file_exists "lock holder file exists" "$pid_file"
   # Empty agents queue → capture degrades to the mock's default short ID
-  assert_eq "lock holder is the session token" "deadbeef" "$(cat "$pid_file")"
+  assert_eq "lock holder is the session token" "deadbeef" "$(lock_holder)"
 }
 
 @test "spawn.sh handle file contains the captured session token" {
@@ -302,24 +308,17 @@ commit_settings() {
 # the issue lock (ADR-0012: terminal status). --resume must therefore
 # acquire the lock itself instead of assuming it was inherited.
 
-# lock_pid_file — path of issue 42's lock holder file (may not exist)
-lock_pid_file() {
-  local lock_dir
-  lock_dir=$(find "${CEKERNEL_VAR_DIR}/locks" -type d -name 42.lock 2>/dev/null | head -1)
-  echo "${lock_dir:-${CEKERNEL_VAR_DIR}/locks/none/42.lock}/pid"
-}
 
 @test "spawn.sh --resume succeeds and re-acquires the lock after it was released (SUSPEND → cancelled)" {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # notify-complete `cancelled` releases the lock (SUSPEND path)
-  rm -rf "$(dirname "$(lock_pid_file)")"
+  lock_api issue_lock_release
 
   mock_claude_enqueue_short_id "cafef00d"
   run_spawn --resume
   assert_eq "resume exits 0" "0" "$status"
-  assert_file_exists "lock re-acquired" "$(lock_pid_file)"
-  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock re-acquired by the resumed session token" "cafef00d" "$(lock_holder)"
 }
 
 @test "spawn.sh --resume reclaims the lock from the exited previous Worker (changes-requested)" {
@@ -331,17 +330,17 @@ lock_pid_file() {
   mock_claude_enqueue_short_id "cafef00d"
   run_spawn --resume
   assert_eq "resume exits 0" "0" "$status"
-  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock holder is the resumed session token" "cafef00d" "$(lock_holder)"
 }
 
 @test "spawn.sh --resume exits 2 when a live process holds the lock" {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # Another live process owns the issue (numeric PID holder = this shell)
-  echo "$$" > "$(lock_pid_file)"
+  lock_api issue_lock_update_pid "$$"
 
   run_spawn --resume
   assert_eq "resume refused with exit 2" "2" "$status"
-  assert_eq "lock holder unchanged" "$$" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock holder unchanged" "$$" "$(lock_holder)"
   assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
 }

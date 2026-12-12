@@ -316,6 +316,106 @@ worker_state() {
   assert_not_exists "empty repo-hash dir removed" "$empty_hash"
 }
 
+# ── gc: symlink issue locks (ADR-0005 Amendment 2, #701) ──
+# Current locks are <issue>.holder symlinks. gc reclaims a dead holder's
+# lock through the same guarded path as acquire, and expires leftover
+# reclaim guards / update temps (a reclaimer that died mid-reclaim).
+
+GC_REPO="/tmp/test-repo-gc-holder"
+
+# holder_lock <issue> <holder> — take a lock via the public API and hand
+# it to <holder>
+holder_lock() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  issue_lock_acquire "$GC_REPO" "$1"
+  issue_lock_update_pid "$GC_REPO" "$1" "$2"
+}
+
+holder_lock_exists() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  issue_lock_exists "$GC_REPO" "$1"
+}
+
+# lock_artifact <name> — path next to the locks of GC_REPO
+lock_artifact() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  echo "${CEKERNEL_VAR_DIR}/locks/$(issue_lock_repo_hash "$GC_REPO")/$1"
+}
+
+@test "gc removes a symlink lock whose holder is dead" {
+  holder_lock 81 99999999
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 81
+  assert_eq "stale lock removed" "1" "$status"
+}
+
+@test "gc preserves a symlink lock whose holder is alive" {
+  holder_lock 82 "$$"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 82
+  assert_eq "live lock preserved" "0" "$status"
+}
+
+@test "gc --dry-run reports a stale symlink lock without removing it" {
+  holder_lock 83 99999999
+  run bash "$ORCHCTL" gc --dry-run
+  assert_match "dry-run names the stale lock" "would remove stale lock.*83\.holder" "$output"
+  run holder_lock_exists 83
+  assert_eq "stale lock preserved in dry-run" "0" "$status"
+}
+
+@test "gc expires a reclaim guard older than 600s and keeps a fresh one" {
+  holder_lock 84 "$$"
+  local old_guard fresh_guard
+  old_guard=$(lock_artifact "84.holder.reap.dead0000")
+  fresh_guard=$(lock_artifact "84.holder.reap.dead1111")
+  mkdir -p "$old_guard" "$fresh_guard"
+  touch -t 202001010000 "$old_guard"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  assert_not_exists "old guard expired" "$old_guard"
+  assert_dir_exists "fresh guard kept (reclaim may be in flight)" "$fresh_guard"
+}
+
+@test "gc reclaims a dead holder's lock in one run when its orphaned guard has expired" {
+  holder_lock 86 99999999
+  local old_guard
+  old_guard=$(lock_artifact "86.holder.reap.99999999")
+  mkdir -p "$old_guard"
+  touch -t 202001010000 "$old_guard"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 86
+  assert_eq "stale lock removed in the same run" "1" "$status"
+}
+
+@test "gc leaves a dead holder's lock to an in-flight reclaimer (fresh guard)" {
+  holder_lock 87 99999999
+  mkdir -p "$(lock_artifact "87.holder.reap.99999999")"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 87
+  assert_eq "lock left to the reclaimer" "0" "$status"
+}
+
+@test "gc expires a leftover holder-update temp older than 600s" {
+  holder_lock 85 "$$"
+  local old_tmp
+  old_tmp=$(lock_artifact "85.holder.tmp.12345")
+  ln -s deadbeef "$old_tmp"
+  touch -h -t 202001010000 "$old_tmp"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  if [[ -L "$old_tmp" ]]; then
+    echo "FAIL: old update temp still present: $old_tmp" >&2
+    return 1
+  fi
+  run holder_lock_exists 85
+  assert_eq "live lock untouched" "0" "$status"
+}
+
 # ── gc: orphan IPC file cleanup ──
 
 @test "gc removes orphan state/priority/type/signal files (no FIFO)" {
@@ -999,15 +1099,17 @@ make_sweep_repo() {
 
 # Create an issue lock for $1 with a LIVE holder ($$) — the escalation
 # case: section-2's holder-liveness gc must NOT free it; only the
-# PR-state sweep may. Sets: SWEEP_LOCK
+# PR-state sweep may. Sets: SWEEP_ISSUE
 make_sweep_lock() {
   local issue="$1"
   source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
-  local hash
-  hash=$(issue_lock_repo_hash "$SWEEP_ROOT")
-  SWEEP_LOCK="${CEKERNEL_VAR_DIR}/locks/${hash}/${issue}.lock"
-  mkdir -p "$SWEEP_LOCK"
-  echo "$$" > "${SWEEP_LOCK}/pid"
+  issue_lock_acquire "$SWEEP_ROOT" "$issue"   # holder: this live process
+  SWEEP_ISSUE="$issue"
+}
+
+# sweep_lock_exists — exit 0 while the sweep lock exists (any holder)
+sweep_lock_exists() {
+  issue_lock_exists "$SWEEP_ROOT" "$SWEEP_ISSUE"
 }
 
 run_gc_in_repo() {
@@ -1027,7 +1129,28 @@ run_gc_in_repo() {
   assert_not_exists "worktree removed" "$SWEEP_WT"
   assert_eq "local branch deleted" "" \
     "$(git -C "$SWEEP_REPO" branch --list "$SWEEP_BRANCH")"
-  assert_not_exists "lock released despite live holder" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock released despite live holder" "1" "$status"
+}
+
+@test "gc sweep does not release a lock while a reclaim of its holder is in flight" {
+  # The sweep releases regardless of holder liveness, so it must use the
+  # same guarded compare-and-delete as acquire: a live reap guard for the
+  # current holder means another process is replacing the lock right now
+  # (#708 review, finding 1).
+  make_sweep_repo 46
+  make_sweep_lock 46
+  mkdir -p "$IPC"
+  echo "TERMINATED:2026-07-11T10:00:00Z:ci-passed:pr-99" > "${IPC}/worker-46.state"
+  local guard
+  guard="${CEKERNEL_VAR_DIR}/locks/$(issue_lock_repo_hash "$SWEEP_ROOT")/46.holder.reap.$(issue_lock_holder "$SWEEP_ROOT" 46)"
+  mkdir -p "$guard"
+  mock_bin gh 'echo MERGED'
+
+  run_gc_in_repo
+  assert_eq "gc exit 0" "0" "$status"
+  run sweep_lock_exists
+  assert_eq "lock left to the in-flight reclaimer" "0" "$status"
 }
 
 @test "gc sweep reclaims worktree when PR is closed (rejected disposition)" {
@@ -1048,7 +1171,8 @@ run_gc_in_repo() {
   run_gc_in_repo
   assert_eq "gc exit 0" "0" "$status"
   assert_dir_exists "worktree preserved (open PR = disposition pending)" "$SWEEP_WT"
-  assert_dir_exists "lock preserved" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock preserved" "0" "$status"
 }
 
 @test "gc sweep preserves worktree and lock when gh fails (cannot verify)" {
@@ -1059,7 +1183,8 @@ run_gc_in_repo() {
   run_gc_in_repo
   assert_eq "gc exit 0 despite gh failure" "0" "$status"
   assert_dir_exists "worktree preserved (gh failed → never reap on doubt)" "$SWEEP_WT"
-  assert_dir_exists "lock preserved" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock preserved" "0" "$status"
 }
 
 @test "gc sweep preserves worktree when no PR exists for the branch" {
@@ -1091,7 +1216,8 @@ run_gc_in_repo() {
   run_gc_in_repo --dry-run
   assert_eq "gc exit 0" "0" "$status"
   assert_dir_exists "worktree preserved in dry-run" "$SWEEP_WT"
-  assert_dir_exists "lock preserved in dry-run" "$SWEEP_LOCK"
   assert_match "dry-run names the worktree" "would reclaim worktree" "$output"
   assert_match "dry-run names the lock" "would release lock" "$output"
+  run sweep_lock_exists
+  assert_eq "lock preserved in dry-run" "0" "$status"
 }
