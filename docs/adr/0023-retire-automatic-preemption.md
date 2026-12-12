@@ -123,9 +123,10 @@ finish while issues remain on its Suspended Issues List.
      List (unchanged);
    - backfills a freed slot from the **queue first, regardless of nice
      value**, and from the Suspended Issues List (lowest nice first) only
-     when the queue is empty. This reverses ADR-0008 Decision 4 rule 3.
+     when the queue is empty.
      A suspended `critical` issue therefore waits behind a queued `low`
-     one: the human has asked it to step aside;
+     one: the human has asked it to step aside. This changes the backfill
+     order of ADR-0008 Decision 4 rules 1–3, not only rule 3;
    - terminates only when the queue **and the Suspended Issues List** are
      both empty and all Workers are terminal (*Queuing* step 4 gains the
      second condition);
@@ -142,15 +143,39 @@ finish while issues remain on its Suspended Issues List.
    takes effect at the Worker's next phase boundary, which may be many
    minutes away.
 
-4. **`orchctl resume` accepts a suspended Worker.** `orchctl resume`
-   additionally accepts `TERMINATED` with a detail starting with
-   `cancelled:SUSPEND`, sets it to `READY` and prints the
-   `spawn-worker.sh --resume` command, as it does for `crashed*`. This
-   is the human path for an issue whose Orchestrator has finished or is
-   not the one the human is working with. It is a script change, done
-   with TDD in the implementation. The never-written `SUSPENDED` state
-   is left as is; removing it from the state vocabulary is a separate
-   change.
+4. **`orchctl resume` accepts a suspended Worker, but only once its
+   Orchestrator is gone.** While the Orchestrator that suspended the
+   Worker is alive, the issue belongs to that Orchestrator's Suspended
+   Issues List, and Decision 3 guarantees that it will be resumed before
+   the Orchestrator finishes. A human resume at that point would compete
+   with the Orchestrator:
+   - the `READY` state written by `orchctl resume` occupies one of the
+     Orchestrator's slots (`spawn.sh` counts every non-`TERMINATED` state);
+   - a Worker started from the printed command joins that slot pool
+     without being watched or reviewed by the Orchestrator;
+   - the Orchestrator's own later `--resume` then fails on the issue lock
+     with exit 2, which it cannot tell apart from a full slot pool, so the
+     issue never leaves its List and the Orchestrator cannot finish.
+
+   Therefore, for `TERMINATED` with a detail starting with
+   `cancelled:SUSPEND`:
+   - if the owning Orchestrator session is alive, `orchctl resume` refuses
+     with a message that the Orchestrator will resume the issue. "Alive"
+     means any verdict other than verifiably dead: the session token in
+     `orchestrator.claude-session-id` is judged with
+     `claude_bg_token_verdict`, as `orchctl gc` already does (ADR-0018),
+     and `query-failed` / `unknown-value` count as alive, because a wrong
+     refusal is recoverable and a double resume is not;
+   - if the owning Orchestrator is verifiably dead (`done`, `stopped`,
+     `not-listed`, or no token), `orchctl resume` sets `READY` and prints
+     the `spawn-worker.sh --resume` command, as it does for `crashed*`.
+
+   This is the human path after an Orchestrator crash or kill. Under
+   Decision 3 it is the only way an Orchestrator can end with issues still
+   suspended. It is a script change, done with TDD in the implementation;
+   the tests switch the Orchestrator session between alive and dead with
+   the mock `claude` shim. The never-written `SUSPENDED` state is left as
+   is; removing it from the state vocabulary is a separate change.
 
 5. **Unused configuration is deprecated, not removed.** Nothing reads
    `CEKERNEL_MIN_RUNTIME` once Decision 1 lands. It is marked deprecated
@@ -171,10 +196,14 @@ finish while issues remain on its Suspended Issues List.
      witness that resumes first.
    - `SuspendedEventuallyResumes` (#700) and `EveryIssueResolved` keep
      same-module witnesses. They are mutations that drop the #700 lock
-     handover and the new termination condition, respectively. They
-     replace the old witnesses, whose counterexamples came from the
-     retired TERM/`--force` path. `WithinLimit` keeps its slot-guard
-     mutation witness.
+     handover and the new termination condition, respectively. The old
+     `SuspendedEventuallyResumes` witness (`Preemption.cfg`) already came
+     from the missing #700 handover, so its replacement is the same fault
+     in the new module. The old `EveryIssueResolved` witness
+     (`PreemptionFix700.cfg`) came from the retired TERM/`--force` path
+     and is replaced by the termination-condition mutation. `WithinLimit`
+     keeps an equivalent of its slot-guard mutation witness
+     (`PreemptionFix704NoSlotGuard.cfg`).
    - The `Preemption*.cfg` configs and their manifest lines are removed,
      with the reason "modelled behavior retired by ADR-0023".
      `docs/formal-verification.md` keeps the #700/#704 findings as
@@ -187,7 +216,7 @@ finish while issues remain on its Suspended Issues List.
 
 7. **ADR-0008 is annotated.** ADR-0008 Decision 3 is marked *Superseded
    by ADR-0023*, and Decision 4 is marked *Amended by ADR-0023* (the
-   backfill order and the termination condition).
+   backfill order of rules 1–3 and the termination condition).
 
 ### UNIX Philosophy Alignment
 
@@ -297,6 +326,12 @@ would also keep the Auto-Resume ordering that defeats `orchctl suspend`.
   `MAX_ORCHESTRATORS × MAX_ORCH_CHILDREN` only as far as the skills
   enforce the Orchestrator limit, and each Orchestrator has its own
   context and cost.
+- A Worker that a human resumes after its Orchestrator died has no
+  Orchestrator watching it or running its review. This is the same
+  limitation as the existing `crashed*` recovery path.
+- `orchctl resume` on a suspended issue is refused while its
+  Orchestrator is alive, including when the liveness query fails. The
+  human then waits for the Orchestrator, or stops it first.
 - A suspended high-priority issue waits behind queued low-priority ones
   (queue first, regardless of nice). This follows from treating a
   suspend as an explicit request to step aside.
