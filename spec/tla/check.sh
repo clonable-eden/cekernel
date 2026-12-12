@@ -25,8 +25,12 @@
 # Exit codes:
 #   0  every config matched its expectation
 #   1  at least one config did not match
-#   2  usage error, missing jar, or malformed / empty manifest
+#   2  usage error, missing jar, malformed / empty manifest, or a manifest
+#      that disagrees with the configs on disk (a *.cfg next to the
+#      manifest that it does not list, or a listed config that is missing)
 set -euo pipefail
+# Manifest lines are split into words; never expand globs in them.
+set -f
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -63,6 +67,8 @@ malformed() {
 }
 
 # Validate the whole manifest before running TLC, so a typo fails fast.
+listed="$(mktemp "${TMPDIR:-/tmp}/cekernel-tlc-listed.XXXXXX")"
+trap 'rm -f "$listed"' EXIT
 lineno=0
 checks=0
 while IFS= read -r line || [[ -n "$line" ]]; do
@@ -90,12 +96,30 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       ;;
     *) malformed "$lineno" "unknown kind: $1" ;;
   esac
+  [[ -f "${SPEC_DIR}/$3" ]] || malformed "$lineno" "config not found: $3"
+  echo "$3" >> "$listed"
   checks=$((checks + 1))
 done < "$MANIFEST"
 [[ "$checks" -gt 0 ]] || malformed "$lineno" "no holds or witness entries"
 
+# Every config next to the manifest must be listed: an unlisted config
+# would never be checked, and CI would stay green (ADR-0022).
+unlisted=0
+set +f
+cfgs=("$SPEC_DIR"/*.cfg)
+set -f
+for cfg in "${cfgs[@]}"; do
+  [[ -e "$cfg" ]] || continue
+  name="$(basename "$cfg")"
+  if ! grep -qxF "$name" "$listed"; then
+    echo "check.sh: ${name} is not listed in ${MANIFEST}" >&2
+    unlisted=$((unlisted + 1))
+  fi
+done
+[[ "$unlisted" -eq 0 ]] || exit 2
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cekernel-tlc.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
+trap 'rm -rf "$WORK_DIR" "$listed"' EXIT
 
 failed=0
 while IFS= read -r line || [[ -n "$line" ]]; do

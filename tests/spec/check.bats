@@ -40,8 +40,20 @@ stage_tlc() {
   printf '%s\n' "${3:-}" > "${TLC_STAGE}/$1.out"
 }
 
+# manifest <line>... — write the manifest and create every config it names,
+# so the manifest and the configs on disk agree unless a test says otherwise.
 manifest() {
   printf '%s\n' "$@" > "${SPEC}/manifest.txt"
+  local line
+  for line in "$@"; do
+    set -f
+    # shellcheck disable=SC2086
+    set -- $line
+    set +f
+    case "${1:-}" in
+      holds|witness) [[ -n "${3:-}" ]] && touch "${SPEC}/$3" ;;
+    esac
+  done
 }
 
 run_check() {
@@ -178,4 +190,31 @@ run_check() {
   assert_eq "no --jar" "2" "$status"
   run bash "$CHECK" --jar "${BATS_TEST_TMPDIR}/nope.jar" "${SPEC}/manifest.txt"
   assert_eq "jar not found" "2" "$status"
+}
+
+@test "a config on disk that the manifest does not list exits 2 before running TLC" {
+  manifest "holds A A.cfg 0 -"
+  touch "${SPEC}/Forgotten.cfg"
+  stage_tlc A.cfg 0
+  run_check
+  assert_eq "exit 2" "2" "$status"
+  assert_match "names the config" "Forgotten.cfg" "$output"
+  assert_not_exists "TLC not run" "${TLC_STAGE}/argv.log"
+}
+
+@test "a manifest entry whose config file does not exist exits 2" {
+  manifest "holds A A.cfg 0 -"
+  rm -f "${SPEC}/A.cfg"
+  run_check
+  assert_eq "exit 2" "2" "$status"
+  assert_match "names the config" "A.cfg" "$output"
+}
+
+@test "glob characters in a manifest line are not expanded" {
+  manifest "holds * A.cfg 0 -"
+  touch "${SPEC}/x" "${SPEC}/y"
+  stage_tlc A.cfg 0
+  run bash -c "cd '${SPEC}' && bash '${CHECK}' --jar '${JAR}' manifest.txt"
+  assert_eq "exit 0" "0" "$status"
+  assert_match "module passed literally" "-config A.cfg \\*$" "$(cat "${TLC_STAGE}/argv.log")"
 }
