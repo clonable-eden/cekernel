@@ -897,6 +897,19 @@ cmd_gc() {
     for repo_hash_dir in "$locks_dir"/*/; do
       [[ -d "$repo_hash_dir" ]] || continue
 
+      local leftover
+      while IFS= read -r leftover; do
+        [[ -n "$leftover" ]] || continue
+        if [[ "$dry_run" -eq 1 ]]; then
+          echo "[dry-run] would remove expired lock artifact: $leftover" >&2
+        else
+          rm -rf "$leftover"
+        fi
+        cleaned=$((cleaned + 1))
+      done < <(find "$repo_hash_dir" -mindepth 1 -maxdepth 1 \
+                 \( -name '*.holder.reap.*' -o -name '*.holder.tmp.*' \) \
+                 -mmin +10 2>/dev/null)
+
       local holder_lock
       for holder_lock in "$repo_hash_dir"*.holder; do
         [[ -L "$holder_lock" ]] || continue
@@ -910,19 +923,6 @@ cmd_gc() {
           cleaned=$((cleaned + 1))
         fi
       done
-
-      local leftover
-      while IFS= read -r leftover; do
-        [[ -n "$leftover" ]] || continue
-        if [[ "$dry_run" -eq 1 ]]; then
-          echo "[dry-run] would remove expired lock artifact: $leftover" >&2
-        else
-          rm -rf "$leftover"
-        fi
-        cleaned=$((cleaned + 1))
-      done < <(find "$repo_hash_dir" -mindepth 1 -maxdepth 1 \
-                 \( -name '*.holder.reap.*' -o -name '*.holder.tmp.*' \) \
-                 -mmin +10 2>/dev/null)
 
       for lock_dir in "$repo_hash_dir"*.lock; do
         [[ -d "$lock_dir" ]] || continue
@@ -1237,11 +1237,12 @@ cmd_gc() {
       if issue_lock_exists "$sweep_root" "$sweep_issue"; then
         if [[ "$dry_run" -eq 1 ]]; then
           echo "[dry-run] would release lock: issue #${sweep_issue} (${sweep_root})" >&2
+          cleaned=$((cleaned + 1))
+        elif issue_lock_release_stale "$sweep_root" "$sweep_issue"; then
+          cleaned=$((cleaned + 1))
         else
-          issue_lock_release_stale "$sweep_root" "$sweep_issue" || \
-            echo "gc: lock for issue #${sweep_issue} is being reclaimed — left in place" >&2
+          echo "gc: lock for issue #${sweep_issue} changed or is being reclaimed — left in place" >&2
         fi
-        cleaned=$((cleaned + 1))
       fi
     done
   fi
