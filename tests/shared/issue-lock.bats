@@ -294,3 +294,48 @@ lock_with_token() {
   run issue_lock_acquire "$REPO_A" "$ISSUE"
   assert_eq "acquire fails (short-ID holder alive)" "1" "$status"
 }
+
+# ── Concurrent stale reclaim (#701, ADR-0005 Amendment 2) ──
+# Two acquirers race on a lock whose holder is a dead session token.
+# The `claude agents --json` shim delays the liveness verdict: the first
+# caller gets it after 0.5s, the second after 1.5s. Both read the stale
+# holder at t≈0, so the slower one decides on a stale observation after
+# the faster one has already reclaimed the lock (path 1 in #701).
+
+# race_acquirer <out-file> — run issue_lock_acquire in a separate process
+# (distinct $$). A winner records OK and stays alive for 3s, as spawn.sh
+# does until issue_lock_update_pid, so its PID holder is verifiably live.
+race_acquirer() {
+  local out="$1"
+  bash -c "source '${LOCK_SCRIPT}'
+    if issue_lock_acquire '${REPO_A}' '${ISSUE}' 2>/dev/null; then
+      echo OK > '${out}'; sleep 3
+    else
+      echo FAIL > '${out}'
+    fi" &
+}
+
+@test "concurrent reclaim of a stale lock admits exactly one acquirer" {
+  local gate="${BATS_TEST_TMPDIR}/verdict-gate"
+  mkdir -p "$gate"
+  # Dead holder: `agents --json` lists no sessions (not-listed = dead).
+  mock_bin claude "if mkdir '${gate}/first' 2>/dev/null; then sleep 0.5; else sleep 1.5; fi
+echo '[]'"
+  issue_lock_acquire "$REPO_A" "$ISSUE"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "dead0000-1111-4222-8333-444455556666"
+
+  race_acquirer "${BATS_TEST_TMPDIR}/a.out"
+  race_acquirer "${BATS_TEST_TMPDIR}/b.out"
+  sleep 2.5   # both verdicts returned; any winner is still alive
+
+  local winners
+  winners=$(cat "${BATS_TEST_TMPDIR}"/[ab].out 2>/dev/null | grep -c '^OK$' || true)
+  run issue_lock_check "$REPO_A" "$ISSUE"
+  local check_status="$status"
+  wait
+
+  assert_eq "exactly one acquirer wins" "1" "$winners"
+  # The winner must actually be published as the holder (path 4 in #701:
+  # an acquirer that returns 0 without a lock on disk).
+  assert_eq "lock is held by the live winner" "0" "$check_status"
+}
