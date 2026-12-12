@@ -190,7 +190,7 @@ keeping these specs. Ways to reduce it, from cheapest to strongest:
 
 ## CI decision: no-go for now, conditional go later
 
-**Do not add TLC to CI yet.** Six of the nine configs model the *current*
+**Do not add TLC to CI yet.** Six of the ten configs model the *current*
 implementation and are expected to fail, because they reproduce open bugs
 (#700, #701, #703, #704). Running them in CI would either always be red or
 need inverted "expect a violation" checks. Neither guards anything.
