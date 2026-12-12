@@ -48,22 +48,26 @@ bare_mode_prepare "$REPO_ROOT"
 # here never reaches the session when the daemon is already running
 # (verified v2.1.346, #702). The env therefore travels in the session's
 # settings (`env` key), which the session applies itself. A second
-# --settings replaces the first entirely (verified v2.1.346), so the
+# --settings replaces the first entirely (verified with claude -p, v2.1.346), so the
 # user's CEKERNEL_CLAUDE_SETTINGS (e.g. apiKeyHelper for scheduled runs)
 # is merged into ONE file that replaces bare_mode_prepare's --settings.
 SETTINGS_SRC="${CEKERNEL_CLAUDE_SETTINGS:-}"
 SETTINGS_FILE="${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
 if [[ -n "$SETTINGS_SRC" ]]; then
   if ! jq -e 'type == "object"' "$SETTINGS_SRC" >/dev/null 2>&1; then
-    echo "Error: CEKERNEL_CLAUDE_SETTINGS is not a readable JSON object: ${SETTINGS_SRC}" >&2
+    echo "Error: CEKERNEL_CLAUDE_SETTINGS must be a path to a readable JSON object file: ${SETTINGS_SRC}" >&2
     exit 1
   fi
 else
   SETTINGS_SRC=/dev/null
 fi
-jq -n --slurpfile src "$SETTINGS_SRC" \
-  '($src[0] // {}) | .env = ((.env // {}) + {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"})' \
-  > "$SETTINGS_FILE"
+# Owner-only: the merged copy may carry secrets from the user's env.
+# Remove first so an earlier, wider-mode file is not reused.
+rm -f "$SETTINGS_FILE"
+( umask 077
+  jq -n --slurpfile src "$SETTINGS_SRC" \
+    '($src[0] // {}) | .env = ((.env // {}) + {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"})' \
+    > "$SETTINGS_FILE" )
 
 SPAWN_FLAGS=()
 _skip_next=0
