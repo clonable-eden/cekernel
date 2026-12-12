@@ -625,7 +625,52 @@ amendment, resume overwrote any holder.
 or held during suspension names a Worker that has already exited, so any
 other Orchestrator can reclaim it as stale and fresh-spawn the issue,
 which runs `cleanup_stale_worktree` on the preserved worktree. Tracked in
-#706.
+#706 (resolved by Amendment 7).
+
+### Amendment 7: Fresh Spawn Never Deletes a Worktree That Holds Work (2026-12-12)
+
+Amendment 6 recorded a known gap (#706). A lock held across `ci-passed`,
+escalation or suspension names a Worker that has already exited. Any other
+Orchestrator can therefore reclaim it as stale and fresh-spawn the issue.
+The fresh spawn's `cleanup_stale_worktree` then deletes the preserved
+worktree, along with its unpushed commits and its checkpoint.
+
+**Decision**: the guard goes on the destructive step, not on the lock.
+Before cleaning up a stale worktree, `spawn.sh` checks whether the worktree
+holds work:
+
+- commits on its branch ahead of the base,
+- a checkpoint file, or
+- uncommitted changes to tracked files.
+
+Untracked files are not counted: the runtime files (`.cekernel-task.md`,
+`.cekernel-env`) are untracked too, so a source file a Worker has not yet
+`git add`ed is not protected. The base is fetched before the check, so
+commits already merged upstream do not count. The status check runs only
+on a real checkout (one with its own `.git`); in an orphaned directory,
+git would walk up and report the main working tree's changes.
+
+If the worktree holds work, the spawn releases the lock it just took and exits 3, telling
+the operator to resume the issue (`--resume`) or clean it up explicitly
+(`cleanup-worktree.sh`). Exit 2 already means "wait and retry" (capacity
+or a live holder); this state needs a human, so it gets its own code. The stale-worktree cleanup exists for leftovers
+of a failed spawn, and those hold none of this, so it still replaces them.
+
+Alternatives rejected:
+
+- **Make the lock holder the Orchestrator rather than the Worker.** An
+  Orchestrator also exits (escalation outlives it), so this only moves the
+  gap.
+- **Add a "retained" marker that is independent of liveness.** It needs
+  its own lifecycle and gc rules, and a marker left behind would block the
+  issue for good.
+
+The data-preservation check covers all three paths from Amendment 6 with
+one local rule, and it fails safe: the cost of a false positive is an
+exit 3 that a human resolves. One known false positive: in a repository that squash-merges,
+a merged branch is not an ancestor of the base, so its commits still count
+as work. This happens, for example, when a worktree kept with
+`CEKERNEL_KEEP_WORKTREE=true` is fresh-spawned after its issue is reopened.
 
 ## Alternatives Considered
 
