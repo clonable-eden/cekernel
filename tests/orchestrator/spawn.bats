@@ -62,16 +62,14 @@ teardown() {
   rm -rf "$TMP"
 }
 
-# lock_path — issue 42's lock (a symlink naming its holder, ADR-0005
-# Amendment 2); lock_holder — the holder it names (empty if no lock)
-lock_path() {
-  local lock
-  lock=$(find "${CEKERNEL_VAR_DIR}/locks" -name 42.holder 2>/dev/null | head -1)
-  echo "${lock:-${CEKERNEL_VAR_DIR}/locks/none/42.holder}"
+# Issue 42's lock through the public API (ADR-0005 Amendment 2), keyed by
+# the repo root spawn.sh resolves (symlink-free path of the clone)
+lock_api() {
+  local fn="$1"; shift
+  bash -c "source '${CEKERNEL_DIR}/scripts/shared/issue-lock.sh'
+    ${fn} \"\$(git -C '${TMP}/repo' rev-parse --show-toplevel)\" 42 $*"
 }
-lock_holder() {
-  readlink "$(lock_path)" 2>/dev/null || true
-}
+lock_holder() { lock_api issue_lock_holder || true; }
 
 # run_spawn [extra-flags...] — run spawn.sh for issue 42 against base main
 run_spawn() {
@@ -315,7 +313,7 @@ commit_settings() {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # notify-complete `cancelled` releases the lock (SUSPEND path)
-  rm -f "$(lock_path)"
+  lock_api issue_lock_release
 
   mock_claude_enqueue_short_id "cafef00d"
   run_spawn --resume
@@ -339,7 +337,7 @@ commit_settings() {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # Another live process owns the issue (numeric PID holder = this shell)
-  ln -sfn "$$" "$(lock_path)"
+  lock_api issue_lock_update_pid "$$"
 
   run_spawn --resume
   assert_eq "resume refused with exit 2" "2" "$status"
