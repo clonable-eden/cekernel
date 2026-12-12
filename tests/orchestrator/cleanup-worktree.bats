@@ -14,6 +14,7 @@
 
 load '../helpers/assertions'
 load '../helpers/mock-bin'
+load '../helpers/mock-claude'
 
 setup() {
   CEKERNEL_DIR="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
@@ -305,4 +306,65 @@ fi"
   local kill_count
   kill_count=$(grep -c "kill-pane" "$wezterm_log" 2>/dev/null || echo "0")
   assert_eq "only 1 kill-pane call" "1" "$kill_count"
+}
+
+# ── stop must be confirmed before reaping (#703) ──
+# Deleting the state file frees the slot (ADR-0020). If the session is
+# verifiably still alive after `claude stop`, cleanup must fail noisily
+# and leave the state file and worktree in place — otherwise a surviving
+# Worker can re-create its state file next to a newly spawned one.
+
+@test "cleanup refuses to reap a session that survives claude stop" {
+  export CEKERNEL_BACKEND=headless
+  local issue="500"
+  local worktree
+  worktree=$(setup_worktree "$issue")
+  setup_ipc "$issue"
+  local token="aaaa1111-2222-4333-8444-555566667777"
+  echo "$token" > "${CEKERNEL_IPC_DIR}/handle-${issue}.worker"
+  mock_claude
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$token" background /tmp/wt 1700000000000 busy)]"
+
+  run bash "$CLEANUP_SCRIPT" --force "$issue"
+  assert_eq "cleanup fails" "1" "$status"
+  assert_file_exists "state file kept (slot still held)" \
+    "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  assert_dir_exists "worktree kept" "$worktree"
+}
+
+@test "cleanup reaps once claude stop is confirmed" {
+  export CEKERNEL_BACKEND=headless
+  local issue="501"
+  local worktree
+  worktree=$(setup_worktree "$issue")
+  setup_ipc "$issue"
+  local token="aaaa1111-2222-4333-8444-555566667777"
+  echo "$token" > "${CEKERNEL_IPC_DIR}/handle-${issue}.worker"
+  mock_claude
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$token" background /tmp/wt 1700000000000 stopped)]"
+
+  run bash "$CLEANUP_SCRIPT" --force "$issue"
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "state file removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  assert_not_exists "worktree removed" "$worktree"
+}
+
+@test "cleanup proceeds with a warning when the stop cannot be verified" {
+  export CEKERNEL_BACKEND=headless
+  local issue="502"
+  local worktree
+  worktree=$(setup_worktree "$issue")
+  setup_ipc "$issue"
+  local token="aaaa1111-2222-4333-8444-555566667777"
+  echo "$token" > "${CEKERNEL_IPC_DIR}/handle-${issue}.worker"
+  mock_claude
+  mock_claude_fail_agents   # every status query fails: query-failed
+
+  run bash "$CLEANUP_SCRIPT" --force "$issue"
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_file_exists "claude stop was still issued" "${MOCK_CLAUDE_STATE_DIR}/stop.log"
+  assert_not_exists "state file removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  assert_not_exists "worktree removed" "$worktree"
 }

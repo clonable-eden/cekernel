@@ -39,9 +39,29 @@ ISSUE_NUMBER="${1:?Usage: cleanup-worktree.sh [--force] <issue-number>}"
 REPO_ROOT="$(resolve_repo_root)"
 WORKTREE_DIR="${REPO_ROOT}/.worktrees"
 
-# ── Kill all processes via backend (Worker + Reviewer) ──
-# Backend reads handle files internally and kills the processes.
+# ── Stop all sessions via backend (Worker + Reviewer) and confirm ──
+# Deleting the state file below frees the slot (ADR-0020), so a session
+# that verifiably survives the stop must not be reaped — even with
+# --force: it could re-create its state file next to a new Worker (#703).
+# Fail noisily and leave everything in place (Rule of Repair). An
+# unverifiable verdict (query failure) warns and proceeds: cleanup is a
+# deliberate Orchestrator decision and the stop itself was issued.
 if backend_available; then
+  for _handle_file in "${CEKERNEL_IPC_DIR}"/handle-"${ISSUE_NUMBER}".*; do
+    [[ -f "$_handle_file" ]] || continue
+    _handle_type="${_handle_file##*.}"
+    _stop_result=$(backend_stop_confirm "$ISSUE_NUMBER" "$_handle_type")
+    case "$_stop_result" in
+      survived)
+        echo "Error: issue #${ISSUE_NUMBER} ${_handle_type} session is still running after stop — not reaping (state file and worktree kept)." >&2
+        exit 1
+        ;;
+      unverified)
+        echo "Warning: issue #${ISSUE_NUMBER} ${_handle_type} session stop could not be verified — proceeding." >&2
+        ;;
+    esac
+  done
+  # Visualization / any remaining handles (terminal backends kill panes here)
   backend_kill_worker "$ISSUE_NUMBER" 2>/dev/null || true
 fi
 rm -f "${CEKERNEL_IPC_DIR}"/handle-"${ISSUE_NUMBER}".*
