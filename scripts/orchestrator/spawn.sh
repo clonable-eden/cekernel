@@ -17,7 +17,10 @@
 # Exit codes:
 #   0 — Process spawned successfully
 #   1 — General error
-#   2 — Max concurrent processes reached (CEKERNEL_MAX_ORCH_CHILDREN)
+#   2 — Max concurrent processes reached (CEKERNEL_MAX_ORCH_CHILDREN),
+#       or the issue is held by a live process — wait and retry
+#   3 — Fresh spawn refused: a preserved worktree (or branch) holds work (#706) —
+#       needs a human (resume or explicit cleanup); retrying never helps
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -125,6 +128,60 @@ SLUG=$(echo "$ISSUE_TITLE" \
 BRANCH="issue/${ISSUE_NUMBER}-${SLUG}"
 WORKTREE_DIR="${REPO_ROOT}/.worktrees"
 WORKTREE="${WORKTREE_DIR}/${BRANCH}"
+
+# ── Preserved-worktree guard (#706) ──
+# A lock held across ci-passed / escalation (or released by a SUSPEND)
+# names a Worker that has already exited, so another Orchestrator can
+# reclaim it as stale and reach this fresh spawn. The stale-worktree
+# cleanup below exists for leftovers of a failed spawn, which hold no
+# work. Refuse to delete a worktree that does: commits ahead of the base,
+# a checkpoint, or uncommitted changes to tracked files (untracked files
+# are out of scope: the runtime files are untracked too).
+worktree_holds_work() {
+  local worktree="$1" branch="$2" base="$3"
+  if [[ -d "$worktree" ]]; then
+    checkpoint_file_exists "$worktree" && return 0
+  fi
+  # Only a real checkout has its own .git; in an orphaned directory git
+  # would walk up and report the main working tree's changes.
+  if [[ -e "${worktree}/.git" ]]; then
+    if [[ -n "$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+      return 0
+    fi
+  fi
+  if git rev-parse --verify --quiet "$branch" >/dev/null; then
+    local base_ref="origin/${base}"
+    git rev-parse --verify --quiet "$base_ref" >/dev/null || base_ref="$base"
+    if git rev-parse --verify --quiet "$base_ref" >/dev/null; then
+      [[ "$(git rev-list --count "${base_ref}..${branch}")" -gt 0 ]] && return 0
+    fi
+  fi
+  return 1
+}
+
+if [[ "$RESUME" -eq 0 ]]; then
+  # Fetch first so commits already merged upstream are not counted as work
+  if ! git fetch origin "${BASE_BRANCH}" --quiet; then
+    echo "Error: git fetch origin ${BASE_BRANCH} failed" >&2
+    issue_lock_release "$REPO_ROOT" "$ISSUE_NUMBER"
+    exit 1
+  fi
+  if worktree_holds_work "$WORKTREE" "$BRANCH" "$BASE_BRANCH"; then
+    _resume_args="--resume"
+    [[ -n "$ISSUE_REPO" ]] && _resume_args="${_resume_args} --repo ${ISSUE_REPO}"
+    if [[ -d "$WORKTREE" ]]; then
+      echo "Error: issue ${ISSUE_REF} has a preserved worktree with work in it: ${WORKTREE}" >&2
+      echo "Resume it (spawn-worker.sh ${_resume_args} ${ISSUE_NUMBER} ${BASE_BRANCH}) or clean it up explicitly (cleanup-worktree.sh ${ISSUE_NUMBER})." >&2
+    else
+      # Only the branch is left (worktree removed by hand): neither resume
+      # nor cleanup-worktree.sh can act on it.
+      echo "Error: issue ${ISSUE_REF} has unmerged commits on branch ${BRANCH} but no worktree." >&2
+      echo "Restore it (git worktree add ${WORKTREE} ${BRANCH}) and resume (spawn-worker.sh ${_resume_args} ${ISSUE_NUMBER} ${BASE_BRANCH}), or discard it (git branch -D ${BRANCH})." >&2
+    fi
+    issue_lock_release "$REPO_ROOT" "$ISSUE_NUMBER"
+    exit 3
+  fi
+fi
 
 # ── Rollback: clean up resources on failure ──
 rollback() {
@@ -240,7 +297,6 @@ if [[ "$RESUME" -eq 1 ]]; then
 else
   # Normal mode: create new worktree
   mkdir -p "$WORKTREE_DIR"
-  git fetch origin "${BASE_BRANCH}" --quiet
   cleanup_stale_worktree "$WORKTREE" "$BRANCH"
   git worktree add -b "$BRANCH" "$WORKTREE" "origin/${BASE_BRANCH}"
 

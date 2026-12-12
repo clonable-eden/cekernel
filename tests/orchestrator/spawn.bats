@@ -344,3 +344,85 @@ commit_settings() {
   assert_eq "lock holder unchanged" "$$" "$(lock_holder)"
   assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
 }
+
+# ── Fresh spawn must not destroy a preserved worktree (#706) ──
+# A lock "retained" across ci-passed / escalation (or released by a
+# SUSPEND) names a Worker that has already exited, so another Orchestrator
+# can reclaim it as stale and fresh-spawn the issue. The stale-worktree
+# cleanup must then refuse to delete a worktree that holds work.
+
+WT42="issue/42-test-issue"
+
+@test "fresh spawn refuses to delete an existing worktree with commits ahead of base" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "work in progress"
+  local head
+  head=$(git -C "$wt" rev-parse HEAD)
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_eq "worktree and its commit kept" "$head" "$(git -C "$wt" rev-parse HEAD)"
+}
+
+@test "fresh spawn refuses to delete an existing worktree with a checkpoint" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  echo "# checkpoint" > "${wt}/.cekernel-checkpoint.md"
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_file_exists "checkpoint kept" "${wt}/.cekernel-checkpoint.md"
+}
+
+@test "fresh spawn still replaces a stale worktree that holds no work" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  # Pristine leftover (e.g. a failed spawn): no commits, no checkpoint
+  run_spawn
+  assert_eq "fresh spawn replaces it" "0" "$status"
+}
+
+@test "fresh spawn refuses to delete an existing worktree with uncommitted tracked changes" {
+  echo "a" > "${TMP}/upstream/f"
+  git -C "${TMP}/upstream" add f
+  git -C "${TMP}/upstream" -c user.email=t@t -c user.name=t commit -q -m "add f"
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  echo "edited" >> "${wt}/f"
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_eq "uncommitted change kept" "$(printf 'a\nedited')" "$(cat "${wt}/f")"
+}
+
+@test "fresh spawn replaces an orphaned directory even when the main working tree is dirty" {
+  # The main working tree (where the Orchestrator runs) has an uncommitted
+  # change to a tracked file. An orphaned leftover directory has no .git of
+  # its own, so git must not attribute the main tree's change to it.
+  echo "a" > "${TMP}/repo/tracked"
+  git -C "${TMP}/repo" add tracked
+  git -C "${TMP}/repo" -c user.email=t@t -c user.name=t commit -q -m "tracked"
+  echo "dirty" >> "${TMP}/repo/tracked"
+  mkdir -p "${TMP}/repo/.worktrees/${WT42}"
+  echo "leftover" > "${TMP}/repo/.worktrees/${WT42}/junk"
+
+  run_spawn
+  assert_eq "fresh spawn replaces the orphan" "0" "$status"
+  assert_file_exists "a real worktree now" "${TMP}/repo/.worktrees/${WT42}/.git"
+}
+
+@test "fresh spawn does not count commits already merged upstream as work" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "merged work"
+  # Upstream merges the work; the local origin/main is not fetched yet
+  git -C "${TMP}/upstream" pull -q --ff-only "${TMP}/repo" "$WT42"
+
+  run_spawn
+  assert_eq "fresh spawn replaces the merged leftover" "0" "$status"
+}
