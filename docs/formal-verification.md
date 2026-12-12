@@ -37,6 +37,12 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC \
 Pass `-metadir` so that TLC's `states/` directory stays out of the
 repository. Every config finishes in a few seconds.
 
+To check every config against the manifest, as CI does:
+
+```bash
+spec/tla/check.sh --jar /path/to/tla2tools.jar
+```
+
 | Module | Config | Models | Expected result | Distinct states |
 |---|---|---|---|---|
 | `IssueLock` | `IssueLock.cfg` | current lock, no lock at start | **violation** (`MutualExclusion`, #701 ③) | 56 |
@@ -44,7 +50,10 @@ repository. Every config finishes in a few seconds.
 | `IssueLockFixed` | `IssueLockFixed.cfg` | symlink lock (#701 candidate) | holds | 27 |
 | `IssueLockFixed` | `IssueLockFixedStale.cfg` | same, stale lock at start | holds | 118 |
 | `WorkerLifecycle` | `WorkerLifecycle.cfg` | current, headless, worktree removed | **violation** (`NoResurrection`) | 194 |
-| `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | current, dialog approvable, `KEEP_WORKTREE=true` | **violation** (#703) | 205 |
+| `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | current, dialog approvable, `KEEP_WORKTREE=true` | **violation** (`NoResurrection`, #703) | 205 |
+| `WorkerLifecycle` | `WorkerLifecycleAttachWithinLimit.cfg` | same as `WorkerLifecycleAttach`, `WithinLimit` only | **violation** (`WithinLimit`, #703 slot overflow) | 366 |
+| `WorkerLifecycle` | `WorkerLifecycleAttachTerminatedIsFinal.cfg` | same, `TerminatedIsFinal` only | **violation** (`TerminatedIsFinal`, #703) | 873 |
+| `WorkerLifecycle` | `WorkerLifecycleAttachResultPreserved.cfg` | same, `ResultPreserved` only | **violation** (`ResultPreserved`, #703) | 880 |
 | `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
 | `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
 | `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
@@ -188,31 +197,12 @@ keeping these specs. Ways to reduce it, from cheapest to strongest:
 4. Turn counterexamples into bats repro tests (done here for D, B, A, H, and
    I as scratch scripts, not committed).
 
-## CI decision: no-go for now, conditional go later
+## CI
 
-**Do not add TLC to CI yet.** Six of the ten configs model the *current*
-implementation and are expected to fail, because they reproduce open bugs
-(#700, #701, #703, #704). Running them in CI would either always be red or
-need inverted "expect a violation" checks. Neither guards anything.
-
-**Revisit when the fixes land.** When #701 and #703 are merged, the
-`IssueLockFixed*` and `WorkerLifecycleFixed` configs describe the
-implementation. `PreemptionFix700` stays red until #704 is resolved as well
-as #700. At that point:
-
-- Run the configs that are expected to hold in CI, triggered by a path
-  filter on `spec/` and the mapped scripts (options 1 + 2 above).
-- Record this as an ADR. TLC checks are a new kind of verification outside
-  the "test executable scripts only" rule in [CLAUDE.md](../CLAUDE.md#testing).
-- Consider trace validation (option 3) as the next step if the specs prove
-  stable.
-
-Until then, run TLC locally using the steps above.
-
-**Update (2026-12-12):** the fixes for #700, #701, #703 and #704 are on
-`main`, and the configs that model them (`IssueLockFixed*`,
-`WorkerLifecycleFixed`, `PreemptionFix704`) hold. The conditions above are
-met, but adding TLC to CI still needs the ADR.
+TLC runs in CI. See [ADR-0022](adr/0022-tlc-model-checking-in-ci.md) for the
+decision and [`spec/tla/manifest.txt`](../spec/tla/manifest.txt) for the
+expected result of every config. The PoC's earlier plan (holds-only configs
+plus a mapped-script path filter) was replaced by that ADR.
 
 ## Out of scope / next slices
 

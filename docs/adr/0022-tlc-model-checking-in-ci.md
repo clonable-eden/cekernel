@@ -99,8 +99,10 @@ recorded as data.
    the runner, or the workflow itself changes. It follows the pattern in
    `cekernel-tests.yml`: a `changes` job with paths-filter, the check job,
    and an always-run status job for a ruleset required check. Java 21 (the
-   version the PoC used) is set up with `actions/setup-java`, which means
-   `actions.lock` is regenerated in the same commit. The jar is downloaded
+   version the PoC used) is the JDK preinstalled on the GitHub-hosted
+   runner image (`JAVA_HOME_21_X64`). The job fails if it is missing. This
+   adds no third-party action. (#723 changed this from `actions/setup-java`,
+   which would add an action to `actions.lock` for no gain.) The jar is downloaded
    from the pinned tlaplus release and verified against its sha256 before
    use. Registering the status job as a required check is a repository
    setting, and is part of the implementation.
@@ -185,6 +187,8 @@ drift that review missed.
 
 ### Negative
 
+- CI depends on the runner image shipping JDK 21. If an image update drops
+  it, the TLC job fails noisily at its first step.
 - CI gains a Java/TLC dependency and a jar download from GitHub Releases.
   The download is pinned by sha256, so a changed or yanked asset fails
   noisily.
