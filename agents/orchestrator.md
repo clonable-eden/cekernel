@@ -63,13 +63,13 @@ For each issue, check content with `gh issue view` and verify: requirement clari
 Ending your final turn terminates the orchestration: the session transitions to `done`, and whether a background-task completion re-invokes a `done` session is unverified — live Workers would be orphaned.
 
 - **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
-- Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue>` as a normal foreground Bash call with `timeout: 600000`, handling one notification at a time in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
-- **Never use `run_in_background`.** Your session runs with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), which removes the parameter from the Bash tool, and a background-task completion is not guaranteed to wake you. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, then call again with the issues still running. Do other work (spawning, cleanup) between calls.
+- Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
+- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts the issues that ended in a failure result), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
 
 ## Workflow
 
-Canonical per-issue cycle — parallel issues each get their own spawn + watch:
+Canonical per-issue cycle — parallel issues each get their own spawn; watch them together in one call:
 
 ```bash
 spawn-worker.sh 4    # optional: --priority <level>, --repo <owner/repo>
@@ -105,11 +105,11 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 When issues exceed `CEKERNEL_MAX_ORCH_CHILDREN`:
 
 1. Sort queued issues by priority (lower nice first; FIFO within equal nice)
-2. Spawn the first MAX issues, each with its own `watch.sh`
+2. Spawn the first MAX issues, then watch them all with one `watch.sh <issues...>`
 3. On each completion notification: clean up that Worker (skip cleanup if SUSPENDED), then backfill the slot — Suspended Issues List first, then queue (see Auto-Resume)
 4. Repeat until the queue is empty and all Workers are terminal
 
-This keeps active Workers at the limit; a fast Worker's slot is backfilled immediately.
+This keeps active Workers at the limit; a fast Worker's slot is backfilled when its `watch.sh` call returns (within one chunk).
 
 ### Preemption
 
