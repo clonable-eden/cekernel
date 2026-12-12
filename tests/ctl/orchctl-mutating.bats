@@ -1112,6 +1112,26 @@ run_gc_in_repo() {
   assert_eq "lock released despite live holder" "1" "$status"
 }
 
+@test "gc sweep does not release a lock while a reclaim of its holder is in flight" {
+  # The sweep releases regardless of holder liveness, so it must use the
+  # same guarded compare-and-delete as acquire: a live reap guard for the
+  # current holder means another process is replacing the lock right now
+  # (#708 review, finding 1).
+  make_sweep_repo 46
+  make_sweep_lock 46
+  mkdir -p "$IPC"
+  echo "TERMINATED:2026-07-11T10:00:00Z:ci-passed:pr-99" > "${IPC}/worker-46.state"
+  local guard
+  guard="${CEKERNEL_VAR_DIR}/locks/$(issue_lock_repo_hash "$SWEEP_ROOT")/46.holder.reap.$(issue_lock_holder "$SWEEP_ROOT" 46)"
+  mkdir -p "$guard"
+  mock_bin gh 'echo MERGED'
+
+  run_gc_in_repo
+  assert_eq "gc exit 0" "0" "$status"
+  run sweep_lock_exists
+  assert_eq "lock left to the in-flight reclaimer" "0" "$status"
+}
+
 @test "gc sweep reclaims worktree when PR is closed (rejected disposition)" {
   make_sweep_repo 43
   # No worker state at all → inactive
