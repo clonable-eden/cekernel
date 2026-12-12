@@ -243,8 +243,8 @@ enqueue_capture() {
 # A session inherits the daemon's env, not the caller's: an env export
 # never reaches it when the daemon is already running (verified v2.1.346).
 # The env therefore travels in the session's settings (`env` key). A
-# second --settings replaces the first entirely (verified v2.1.346), so
-# exactly one merged settings file must be passed.
+# second --settings replaces the first entirely (verified with claude -p,
+# v2.1.346), so exactly one merged settings file must be passed.
 
 # settings_paths_from_argv — the value(s) of every --settings flag.
 settings_paths_from_argv() {
