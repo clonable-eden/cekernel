@@ -25,7 +25,12 @@ witness   WorkerLifecycle  WorkerLifecycleAttachResultPreserved.cfg   13 ResultP
 witness   Preemption       Preemption.cfg                             13 -   # SuspendedEventuallyResumes
 witness   Preemption       PreemptionFix700.cfg                       13 -   # EveryIssueResolved
 
-# Unguarded: needs a mutation witness (#724)
-unguarded IssueLockFixed   MutualExclusion
-unguarded IssueLockFixed   LockNamesOwner
-unguarded Preemption       WithinLimit
+# Mutation witnesses: one fix element disabled by a model constant (#724)
+witness   IssueLockFixed   IssueLockFixedStaleNoGuardMutualExclusion.cfg   12 MutualExclusion
+witness   IssueLockFixed   IssueLockFixedStaleNoGuardLockNamesOwner.cfg    12 LockNamesOwner
+witness   IssueLockFixed   IssueLockFixedStaleNoRecheckMutualExclusion.cfg 12 MutualExclusion
+witness   IssueLockFixed   IssueLockFixedStaleNoRecheckLockNamesOwner.cfg  12 LockNamesOwner
+witness   Preemption       PreemptionFix704NoSlotGuard.cfg                 12 WithinLimit
+# The spawn.sh slot guard is the only fix element that protects WithinLimit:
+# removing StopVictim's Cleanup keeps the slot occupied, which blocks spawns
+# (a liveness failure), never over-subscribes them.
