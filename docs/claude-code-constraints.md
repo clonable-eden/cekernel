@@ -91,7 +91,8 @@ the spawned process's environment keeps Bash calls truly in the foreground.
   `run_in_background`); the same value in `--settings '{"env":{...}}'`
   did (also with `--plugin-dir`). **A second `--settings` replaces the
   first entirely** (keys absent from the second, such as `permissions`,
-  are lost), so a spawn must pass exactly one merged settings file.
+  are lost; verified with `claude -p`), so a spawn must pass exactly one
+  merged settings file. Probe evidence: #702 issue comments.
   spawn-orchestrator.sh merges `CEKERNEL_CLAUDE_SETTINGS` with the env
   into `${CEKERNEL_IPC_DIR}/orchestrator.settings.json`. The
   "foreground watch" instructions in orchestrator.md stay as the
