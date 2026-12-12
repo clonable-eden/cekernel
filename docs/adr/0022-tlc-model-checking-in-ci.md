@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed
+Accepted. Implemented in #723 (runner, manifest, workflow) and #724
+(mutation witnesses, which close the coverage gaps listed below).
 
 ## Context
 
@@ -201,6 +202,7 @@ drift that review missed.
   that.
 - Until the witness gaps in the Context table are filled, some holds results
   are not guarded. The manifest lists those properties as unguarded.
+  (Closed by #724: no property is unguarded.)
 - TLC still checks the model, not the scripts. Drift is caught only in
   review (point 5).
 
