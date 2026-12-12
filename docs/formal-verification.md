@@ -23,7 +23,10 @@ reading the code: #701 paths ②–④, #703, and #704.
 
 The PoC used `tla2tools.jar` from the
 [tlaplus v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
-(TLC 2.19) on Java 21.
+(TLC 2.19) on Java 21 (sha256
+`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`; it
+prints `TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)`). Newer jars
+from other releases may be rolling builds with a different version string.
 
 ```bash
 cd spec/tla
@@ -45,6 +48,7 @@ repository. Every config finishes in a few seconds.
 | `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
 | `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
 | `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
+| `Preemption` | `PreemptionFix704.cfg` | #700 + #704 fixes | holds | 191 |
 
 The models are small: two acquirers or Workers (three for the lock fix),
 two issues, and `MaxChildren = 1`. Small bounds find most interleaving bugs.
@@ -134,7 +138,7 @@ Hypotheses A–J came from reading the code before modeling. #701 paths ②–�
 | #700 | `--resume` acquires the lock if it is absent | `SuspendedEventuallyResumes` holds |
 | #701 | Symlink lock + per-holder reap guard + re-read | `MutualExclusion` and `LockNamesOwner` hold (2 and 3 acquirers, with and without a stale lock). Removing the re-read or the guard brings back a violation |
 | #703 | (b) stop before recording `TERMINATED:blocked` + (c) escalate when `claude stop` fails | All four properties hold. (a), (b), and (c) alone each fail. (a) fails on its own check-then-write race |
-| #704 | — | Not modeled yet |
+| #704 | (c)+(d): a victim still alive after the SUSPEND grace is stopped with its worktree kept and added to the Suspended list (no TERM, no `--force`); `cancelled` by TERM escalates (that branch is unreachable in the model, which sends no TERM under the fix) | All four properties hold, including a Worker passing a phase boundary between the re-check and the stop. Without the #700 fix, `SuspendedEventuallyResumes` fails |
 
 ## Method notes
 
@@ -154,6 +158,13 @@ Two further practices were used and should become routine:
 - **Probe invariants.** Before trusting a "holds" result, assert that each
   interesting state is *never* reached (for example `NeverEscalated` or
   `NeverBlockedRecorded`) and check that TLC refutes the assertion.
+  For `PreemptionFix704`, these were refuted: `NeverStopped`
+  (`opc # "stopping"`), `NeverStopRace`
+  (`~(opc = "stopping" /\ sf[Victim] = "TERMINATED")`, the Worker passes a
+  boundary between the re-check and the stop), and `NeverStoppedThenDone`
+  (`~(stopped /\ ostat[Victim] = "done")`, with a probe-only history
+  variable `stopped` set once a `stopping` state is left). Probes live in
+  a scratch copy of the module, not in `spec/`.
 - **Mutation checks.** Remove one element of a fix (the re-read, the guard)
   and check that the violation comes back. This shows the property can detect
   the failure at all.
@@ -198,10 +209,14 @@ as #700. At that point:
 
 Until then, run TLC locally using the steps above.
 
+**Update (2026-12-12):** the fixes for #700, #701, #703 and #704 are on
+`main`, and the configs that model them (`IssueLockFixed*`,
+`WorkerLifecycleFixed`, `PreemptionFix704`) hold. The conditions above are
+met, but adding TLC to CI still needs the ADR.
+
 ## Out of scope / next slices
 
 - Priority queue and preemption beyond one victim and one urgent issue
 - `/cron` and `/at` schedulers
 - Backend differences beyond the `CanUnblock` abstraction
 - Reviewer subagent flow
-- Modeling the #704 candidate fixes
