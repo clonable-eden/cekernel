@@ -316,6 +316,85 @@ worker_state() {
   assert_not_exists "empty repo-hash dir removed" "$empty_hash"
 }
 
+# ── gc: symlink issue locks (ADR-0005 Amendment 2, #701) ──
+# Current locks are <issue>.holder symlinks. gc reclaims a dead holder's
+# lock through the same guarded path as acquire, and expires leftover
+# reclaim guards / update temps (a reclaimer that died mid-reclaim).
+
+GC_REPO="/tmp/test-repo-gc-holder"
+
+# holder_lock <issue> <holder> — take a lock via the public API and hand
+# it to <holder>
+holder_lock() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  issue_lock_acquire "$GC_REPO" "$1"
+  issue_lock_update_pid "$GC_REPO" "$1" "$2"
+}
+
+holder_lock_exists() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  issue_lock_exists "$GC_REPO" "$1"
+}
+
+# lock_artifact <name> — path next to the locks of GC_REPO
+lock_artifact() {
+  source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
+  echo "${CEKERNEL_VAR_DIR}/locks/$(issue_lock_repo_hash "$GC_REPO")/$1"
+}
+
+@test "gc removes a symlink lock whose holder is dead" {
+  holder_lock 81 99999999
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 81
+  assert_eq "stale lock removed" "1" "$status"
+}
+
+@test "gc preserves a symlink lock whose holder is alive" {
+  holder_lock 82 "$$"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 82
+  assert_eq "live lock preserved" "0" "$status"
+}
+
+@test "gc --dry-run reports a stale symlink lock without removing it" {
+  holder_lock 83 99999999
+  run bash "$ORCHCTL" gc --dry-run
+  assert_match "dry-run names the stale lock" "would remove stale lock.*83\.holder" "$output"
+  run holder_lock_exists 83
+  assert_eq "stale lock preserved in dry-run" "0" "$status"
+}
+
+@test "gc expires a reclaim guard older than 600s and keeps a fresh one" {
+  holder_lock 84 "$$"
+  local old_guard fresh_guard
+  old_guard=$(lock_artifact "84.holder.reap.dead0000")
+  fresh_guard=$(lock_artifact "84.holder.reap.dead1111")
+  mkdir -p "$old_guard" "$fresh_guard"
+  touch -t 202001010000 "$old_guard"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  assert_not_exists "old guard expired" "$old_guard"
+  assert_dir_exists "fresh guard kept (reclaim may be in flight)" "$fresh_guard"
+}
+
+@test "gc expires a leftover holder-update temp older than 600s" {
+  holder_lock 85 "$$"
+  local old_tmp
+  old_tmp=$(lock_artifact "85.holder.tmp.12345")
+  ln -s deadbeef "$old_tmp"
+  touch -h -t 202001010000 "$old_tmp"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  if [[ -L "$old_tmp" ]]; then
+    echo "FAIL: old update temp still present: $old_tmp" >&2
+    return 1
+  fi
+  run holder_lock_exists 85
+  assert_eq "live lock untouched" "0" "$status"
+}
+
 # ── gc: orphan IPC file cleanup ──
 
 @test "gc removes orphan state/priority/type/signal files (no FIFO)" {
