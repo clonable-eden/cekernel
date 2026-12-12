@@ -42,9 +42,16 @@ A witness only guards a property if it runs the **same module** and the
 |---|---|---|
 | `IssueLockFixed` | `MutualExclusion`, `LockNamesOwner` | none (`IssueLock` is a separate module) |
 | `WorkerLifecycle` | `NoResurrection` | `WorkerLifecycle`, `WorkerLifecycleAttach` |
-| `WorkerLifecycle` | `WithinLimit`, `TerminatedIsFinal`, `ResultPreserved` | none (TLC stops at the first violation, which is `NoResurrection`) |
-| `Preemption` | `SuspendedEventuallyResumes`, `EveryIssueResolved` | `Preemption`, `PreemptionFix700`, but which property fails is not reported (exit 13) |
+| `WorkerLifecycle` | `WithinLimit` | none today (TLC stops at the first violation, `NoResurrection`). Checked alone, `WorkerLifecycle` and `WorkerLifecycleAttach` violate it |
+| `WorkerLifecycle` | `TerminatedIsFinal`, `ResultPreserved` | none today (same reason). Checked alone, `WorkerLifecycleAttach` violates them |
+| `Preemption` | `SuspendedEventuallyResumes` | `Preemption` only (`PreemptionFix700` includes the #700 fix and satisfies it) |
+| `Preemption` | `EveryIssueResolved` | `Preemption`, `PreemptionFix700`. With both liveness properties in one config, TLC does not report which one fails |
 | `Preemption` | `WithinLimit` | none |
+
+So the `WorkerLifecycle` gaps close by splitting configs per property. A
+new model constant (a mutation) is needed only for `IssueLockFixed`'s two
+properties and `Preemption`'s `WithinLimit`. These per-property results were
+checked with TLC 2.19 and `-workers 1`.
 
 `TypeOK` is excluded: it is a type invariant, not a design property.
 
@@ -64,7 +71,10 @@ recorded as data.
    violated. TLC prints `Invariant <Name> is violated.`, so the check can
    tell the intended violation from an unrelated one. TLC runs with
    `-workers 1`, so that the first reported violation does not depend on
-   the search order of parallel workers.
+   the search order of parallel workers. An expected exit 13 for an
+   action property (`[][A]_vars`) also names it: TLC prints
+   `Action property <Name> is violated.` Only a liveness violation is
+   reported without a name.
 2. **Runner script.** A small script reads the manifest, runs TLC for each
    line, and compares exit code and invariant name. It prints one line per
    config and exits non-zero on any mismatch. It is an executable script, so
@@ -178,9 +188,9 @@ drift that review missed.
 - CI gains a Java/TLC dependency and a jar download from GitHub Releases.
   The download is pinned by sha256, so a changed or yanked asset fails
   noisily.
-- TLC does not name a violated temporal property (exit 13). Point 3's
-  one-property witnesses make this unambiguous, at the cost of more config
-  files.
+- TLC does not name a violated liveness property (exit 13, `Temporal
+  properties were violated.`). Point 3's one-property witnesses make this
+  unambiguous, at the cost of more config files.
 - Witnesses guard against vacuity only. An abstraction that hides a race
   (for example a too-coarse atomic step, as in the PoC's `WorkerLifecycle`
   case) passes both holds and witness configs. Only modeling review catches
