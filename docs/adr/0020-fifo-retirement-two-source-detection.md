@@ -310,6 +310,19 @@ alive. Only kill-then-record combined with escalation on stop failure
 satisfies `TerminatedIsFinal`, `ResultPreserved`, `NoResurrection` and
 `WithinLimit` (`WorkerLifecycleFixed.cfg`).
 
+The model's stop either succeeds or fails; it has no unverifiable outcome.
+The lenient cleanup path in item 3 is therefore outside the checked model.
+If a stop fails while every status query also fails, cleanup frees the slot
+of a live session, which is the `WithinLimit` violation in another form. This
+is accepted: it needs two independent failures at once, and cleanup is
+already a deliberate decision. `watch.sh` has no such path.
+
+The stop is confirmed within about 2 seconds (3 queries, 1 second apart). A
+session that takes longer to leave `claude agents --json` is reported as
+`survived` or `unverified`. That fails safe, but it escalates to a human for
+no reason. The real-machine delay has not been measured yet. If it is longer,
+widen the window in `backend_stop_confirm`.
+
 Unattended supervision (`claude_bg_wait_terminal`, used by cron and at) keeps
 treating `blocked` as terminal. No slot accounting depends on it.
 
