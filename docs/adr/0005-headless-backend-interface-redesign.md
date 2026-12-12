@@ -333,6 +333,18 @@ guarded reclaim instead of its current "judge, then delete" loop.
   an existing path). `ln` and `mv` follow a destination that is a symlink
   to a directory; `-n` on `ln` and the dangling target keep them from
   doing so.
+- **Who may remove a lock**: the owner (`issue_lock_release`) and
+  `orchctl gc`. `gc` removes locks only through the guarded
+  compare-and-delete (`_issue_lock_reap` in remove-only mode, or
+  `issue_lock_release_stale` for the PR-state sweep, which ignores holder
+  liveness). An unguarded non-owner `rm` would break the reclaim invariant
+  above (#708 review).
+- **Residual window**: `issue_lock_update_pid` checks that the lock exists
+  and then renames over it. If the gc sweep releases the lock of a
+  still-spawning owner *and* a new acquirer takes it inside that µs window,
+  the owner overwrites the new lock. This needs a verified-terminal issue
+  (merged or closed PR) to be re-spawned concurrently with its own sweep.
+  It is accepted and not modelled.
 - **Portability**: `ln -sn`, `readlink` (without `-f`) and `mv -f` exist in
   both GNU and BSD userland. Behavior is verified on GNU/Linux. On macOS,
   it is to be verified before release, as a feasibility check.
@@ -362,4 +374,8 @@ the guard are necessary: removing either one reintroduces a violation.
 
 1. `issue-lock.sh` (this amendment's mechanism and legacy handling), with
    tests.
-2. `orchctl gc`: guarded stale reclaim, guard expiry, legacy-lock cleanup.
+2. `orchctl gc`: guarded stale reclaim, guarded PR-state sweep release,
+   guard and update-temp expiry (600 s), legacy-lock cleanup.
+
+Both parts ship in the same release. Part 1 alone would leave a guard
+orphaned by a dead reclaimer unrecoverable.
