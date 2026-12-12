@@ -93,8 +93,10 @@ the spawned process's environment keeps Bash calls truly in the foreground.
   first entirely** (keys absent from the second, such as `permissions`,
   are lost; verified with `claude -p`), so a spawn must pass exactly one
   merged settings file. Probe evidence: #702 issue comments.
-  spawn-orchestrator.sh merges `CEKERNEL_CLAUDE_SETTINGS` with the env
-  into `${CEKERNEL_IPC_DIR}/orchestrator.settings.json`. The
+  `bare_mode_add_env` (`scripts/shared/bare-mode.sh`) merges
+  `CEKERNEL_CLAUDE_SETTINGS` with the env into one owner-only file;
+  spawn-orchestrator.sh uses it for
+  `${CEKERNEL_IPC_DIR}/orchestrator.settings.json`. The
   "foreground watch" instructions in orchestrator.md stay as the
   agent-level baseline. `--bare` with `--settings` env is unverified
   (needs API-key auth)
