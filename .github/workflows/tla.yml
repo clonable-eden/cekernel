@@ -62,8 +62,10 @@ jobs:
     steps:
       - name: Check status
         run: |
-          if [ "${{ needs.tlc.result }}" == "failure" ] || [ "${{ needs.tlc.result }}" == "cancelled" ]; then
-            echo "TLC job ${{ needs.tlc.result }}"
-            exit 1
-          fi
+          for result in "${{ needs.changes.result }}" "${{ needs.tlc.result }}"; do
+            if [ "$result" == "failure" ] || [ "$result" == "cancelled" ]; then
+              echo "changes: ${{ needs.changes.result }}, tlc: ${{ needs.tlc.result }}"
+              exit 1
+            fi
+          done
           echo "TLC model checking passed (tlc skipped or succeeded)"
