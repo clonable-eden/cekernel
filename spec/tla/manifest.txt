@@ -1,0 +1,31 @@
+# Expected TLC result for every config (ADR-0022). Checked by check.sh.
+#
+#   holds     <module> <config> 0 -
+#   witness   <module> <config> 12 <invariant>
+#   witness   <module> <config> 13 <action-property>|-   (- for liveness: TLC does not name it)
+#   unguarded <module> <property>                       (no same-module witness yet)
+#
+# A witness checks exactly one property, so a liveness "-" is unambiguous;
+# the trailing comment names it.
+
+# Holds: the fixed design
+holds     IssueLockFixed   IssueLockFixed.cfg                         0  -
+holds     IssueLockFixed   IssueLockFixedStale.cfg                    0  -
+holds     WorkerLifecycle  WorkerLifecycleFixed.cfg                   0  -
+holds     Preemption       PreemptionFix704.cfg                       0  -
+
+# Witnesses: the pre-fix design violates the property
+witness   IssueLock        IssueLock.cfg                              12 MutualExclusion
+witness   IssueLock        IssueLockStale.cfg                         12 MutualExclusion
+witness   WorkerLifecycle  WorkerLifecycle.cfg                        12 NoResurrection
+witness   WorkerLifecycle  WorkerLifecycleAttach.cfg                  12 NoResurrection
+witness   WorkerLifecycle  WorkerLifecycleAttachWithinLimit.cfg       12 WithinLimit
+witness   WorkerLifecycle  WorkerLifecycleAttachTerminatedIsFinal.cfg 13 TerminatedIsFinal
+witness   WorkerLifecycle  WorkerLifecycleAttachResultPreserved.cfg   13 ResultPreserved
+witness   Preemption       Preemption.cfg                             13 -   # SuspendedEventuallyResumes
+witness   Preemption       PreemptionFix700.cfg                       13 -   # EveryIssueResolved
+
+# Unguarded: needs a mutation witness (#724)
+unguarded IssueLockFixed   MutualExclusion
+unguarded IssueLockFixed   LockNamesOwner
+unguarded Preemption       WithinLimit

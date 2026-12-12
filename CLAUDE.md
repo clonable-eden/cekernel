@@ -64,6 +64,7 @@ Assess whether changes follow these UNIX philosophy principles:
 - **Test independence**: Tests must not share state or depend on execution order.
 - **Edge cases**: Cover null/empty values, boundary values (0, 1, max), and error paths.
 - **TDD compliance**: When TDD is used, verify the Red-Green-Refactor cycle — failing test → minimal fix → refactor. Check commit suffixes: `(RED)`, `(GREEN)`, `(REFACTOR)`.
+- **TLA+ spec drift (ADR-0022)**: When a script listed in the spec ↔ script mapping of [`docs/formal-verification.md`](./docs/formal-verification.md) changes, check whether `spec/tla/` needs a matching update. CI runs TLC only when `spec/tla/` changes, so it cannot detect drift. A change to `spec/tla/manifest.txt` alters what the model is expected to detect; it needs a stated reason.
 - **No tests for non-executable files**: If the change only modifies non-executable files (agent definitions, skill definitions, documentation), there should be no content-based tests (e.g., grep-testing `*.md` for specific strings). If such tests exist, request their removal.
 
 ### Platform Constraints
@@ -342,6 +343,10 @@ teardown() {
 ## CI
 
 GitHub Actions runs `bats --recursive tests/` when changes are detected. PRs that fail tests are not merged.
+
+`tla.yml` runs TLC on every config in `spec/tla/` and compares each result with
+`spec/tla/manifest.txt` (`spec/tla/check.sh`, ADR-0022) when `spec/tla/` changes.
+To run it locally: `spec/tla/check.sh --jar /path/to/tla2tools.jar`.
 
 ### Workflow Lockfile
 
