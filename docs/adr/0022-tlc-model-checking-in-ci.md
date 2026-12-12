@@ -30,7 +30,23 @@ finishes in seconds (at most 4,683 distinct states).
 Without automation, the specs can rot without anyone noticing. Someone edits
 a module and breaks a fix property, or makes a property vacuous, and nothing
 reports it until the next manual TLC run. The PoC's method notes record two
-"holds" results that were wrong at first. Both were vacuous.
+"holds" results that were wrong at first. One was vacuous: the property
+could not be violated because the bad state was unreachable. The other hid
+a race behind a too-coarse atomic step. A witness can catch the first kind
+of error, but not the second (see Consequences).
+
+A witness only guards a property if it runs the **same module** and the
+**same property** as the holds config. Today that coverage has gaps:
+
+| Module | Property in a holds config | Same-module witness that violates it |
+|---|---|---|
+| `IssueLockFixed` | `MutualExclusion`, `LockNamesOwner` | none (`IssueLock` is a separate module) |
+| `WorkerLifecycle` | `NoResurrection` | `WorkerLifecycle`, `WorkerLifecycleAttach` |
+| `WorkerLifecycle` | `WithinLimit`, `TerminatedIsFinal`, `ResultPreserved` | none (TLC stops at the first violation, which is `NoResurrection`) |
+| `Preemption` | `SuspendedEventuallyResumes`, `EveryIssueResolved` | `Preemption`, `PreemptionFix700`, but which property fails is not reported (exit 13) |
+| `Preemption` | `WithinLimit` | none |
+
+`TypeOK` is excluded: it is a type invariant, not a design property.
 
 Adding TLC to CI is a new kind of verification. CLAUDE.md
 [Testing](../../CLAUDE.md#testing) limits tests to the behavior of
@@ -46,22 +62,38 @@ recorded as data.
    per config: module, config and expected exit code (`0`, `12` or `13`).
    For an expected exit 12, the line also names the invariant that must be
    violated. TLC prints `Invariant <Name> is violated.`, so the check can
-   tell the intended violation from an unrelated one.
+   tell the intended violation from an unrelated one. TLC runs with
+   `-workers 1`, so that the first reported violation does not depend on
+   the search order of parallel workers.
 2. **Runner script.** A small script reads the manifest, runs TLC for each
    line, and compares exit code and invariant name. It prints one line per
    config and exits non-zero on any mismatch. It is an executable script, so
    it gets a bats test with a `java` PATH shim (ADR-0017). The test checks the
    comparison logic, not TLC.
-3. **Witness configs stay in CI.** A witness that stops violating means the
-   model lost its power to detect the bug. That is the vacuity failure the
-   PoC hit twice, and it is caught here as a CI failure. Checking witnesses
-   automates the PoC's "mutation checks" for the bugs we already know.
+3. **Witness configs stay in CI, one property each.** A witness that stops
+   violating means the model lost its power to detect the bug. That is the
+   vacuity failure the PoC hit, and it is caught here as a CI failure.
+   The guard is per (module, property). The target is that every design
+   property checked by a holds config has a same-module witness that
+   violates it. To get there:
+   - A witness config checks exactly one property (plus `TypeOK`). This
+     avoids "TLC stops at the first violation". It also makes an exit 13
+     unambiguous, because only one temporal property is checked.
+   - Where no pre-fix behavior violates a property, the witness disables one
+     element of the fix through a model constant. This is a mutation check,
+     like the PoC's #701 checks (remove the re-read or the guard). It is
+     recorded as a config instead of a scratch run.
+   - A property with no witness yet is listed in the manifest as
+     unguarded. That makes the gap visible, not silent.
 4. **Workflow.** A separate workflow (`tla.yml`) runs when `spec/tla/**`,
    the runner, or the workflow itself changes. It follows the pattern in
    `cekernel-tests.yml`: a `changes` job with paths-filter, the check job,
-   and an always-run status job for a ruleset required check. The jar is
-   downloaded from the pinned tlaplus release and verified against its
-   sha256 before use.
+   and an always-run status job for a ruleset required check. Java 21 (the
+   version the PoC used) is set up with `actions/setup-java`, which means
+   `actions.lock` is regenerated in the same commit. The jar is downloaded
+   from the pinned tlaplus release and verified against its sha256 before
+   use. Registering the status job as a required check is a repository
+   setting, and is part of the implementation.
 5. **Model–code drift is handled in review.** When a script in the
    spec ↔ script mapping (`docs/formal-verification.md`) changes, the
    reviewer checks whether the spec needs an update. That is one line in
@@ -70,6 +102,9 @@ recorded as data.
 6. **The testing rule's exception is narrow.** TLC runs on `spec/tla/` only.
    This decision does not allow content assertions on `*.md` or other
    non-executable files.
+7. **`docs/formal-verification.md` points here.** Its "CI decision" section
+   planned holds-only configs with option 1+2. When this ADR is accepted,
+   that section is replaced by a link to this ADR.
 
 ### UNIX Philosophy Alignment
 
@@ -126,8 +161,9 @@ filter. Rejected (Rule of Modularity).
 
 This is option 2 in `docs/formal-verification.md`. It automates the drift
 reminder, but most of its warnings would be false positives (Rule of
-Silence). Deferred. If review misses drift in practice, revisit this or
-go further with trace validation (option 3).
+Silence). Deferred. Revisit it, or go further with trace validation
+(option 3), when a postmortem first finds a failure caused by model–code
+drift that review missed.
 
 ## Consequences
 
@@ -142,11 +178,15 @@ go further with trace validation (option 3).
 - CI gains a Java/TLC dependency and a jar download from GitHub Releases.
   The download is pinned by sha256, so a changed or yanked asset fails
   noisily.
-- For an expected exit 13, the check confirms that *some* temporal property
-  is violated, not which one. TLC does not name the property. A config with
-  several `PROPERTIES` (for example `PreemptionFix700`) is guarded less
-  precisely. Splitting such configs into one property each would close this
-  gap if it matters.
+- TLC does not name a violated temporal property (exit 13). Point 3's
+  one-property witnesses make this unambiguous, at the cost of more config
+  files.
+- Witnesses guard against vacuity only. An abstraction that hides a race
+  (for example a too-coarse atomic step, as in the PoC's `WorkerLifecycle`
+  case) passes both holds and witness configs. Only modeling review catches
+  that.
+- Until the witness gaps in the Context table are filled, some holds results
+  are not guarded. The manifest lists those properties as unguarded.
 - TLC still checks the model, not the scripts. Drift is caught only in
   review (point 5).
 
