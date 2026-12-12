@@ -193,3 +193,26 @@ settings_values() { printf '%s\n' "$output" | awk 'prev == "--settings" {print} 
   run_add_env "" "${BATS_TEST_TMPDIR}/merged.json" NOEQUALS
   assert_eq "exit status" "1" "$status"
 }
+
+@test "bare_mode_add_env keeps flags that follow the replaced --settings" {
+  local src="${BATS_TEST_TMPDIR}/user.json" out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '%s\n' '{}' > "$src"
+  run bash -c "unset ANTHROPIC_API_KEY; export CEKERNEL_CLAUDE_SETTINGS='${src}' CEKERNEL_FALLBACK_MODEL=haiku; source '${BARE_SCRIPT}'; bare_mode_prepare /ctx; bare_mode_add_env '${out}' FOO=1; printf '%s\n' \"\${CEKERNEL_BARE_FLAGS[@]}\""
+  assert_eq "exit status" "0" "$status"
+  assert_eq "single --settings is the merged file" "$out" "$(settings_values)"
+  assert_eq "--fallback-model value kept" "haiku" \
+    "$(printf '%s\n' "$output" | awk 'prev == "--fallback-model" {print} {prev = $0}')"
+}
+
+@test "bare_mode_add_env rejects an empty key" {
+  run_add_env "" "${BATS_TEST_TMPDIR}/merged.json" =VALUE
+  assert_eq "exit status" "1" "$status"
+}
+
+@test "bare_mode_add_env leaves no output file when the merge fails" {
+  local src="${BATS_TEST_TMPDIR}/user.json" out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '%s\n' '{"env":"not-an-object"}' > "$src"
+  run_add_env "$src" "$out" FOO=1
+  assert_eq "exit status" "1" "$status"
+  assert_not_exists "no partial output file" "$out"
+}
