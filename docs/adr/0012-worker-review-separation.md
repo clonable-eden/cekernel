@@ -643,9 +643,17 @@ holds work:
 - a checkpoint file, or
 - uncommitted changes to tracked files.
 
-If it does, the spawn releases the lock it just took and exits 2, telling
+Untracked files are not counted: the runtime files (`.cekernel-task.md`,
+`.cekernel-env`) are untracked too, so a source file a Worker has not yet
+`git add`ed is not protected. The base is fetched before the check, so
+commits already merged upstream do not count. The status check runs only
+on a real checkout (one with its own `.git`); in an orphaned directory,
+git would walk up and report the main working tree's changes.
+
+If the worktree holds work, the spawn releases the lock it just took and exits 3, telling
 the operator to resume the issue (`--resume`) or clean it up explicitly
-(`cleanup-worktree.sh`). The stale-worktree cleanup exists for leftovers
+(`cleanup-worktree.sh`). Exit 2 already means "wait and retry" (capacity
+or a live holder); this state needs a human, so it gets its own code. The stale-worktree cleanup exists for leftovers
 of a failed spawn, and those hold none of this, so it still replaces them.
 
 Alternatives rejected:
@@ -659,7 +667,7 @@ Alternatives rejected:
 
 The data-preservation check covers all three paths from Amendment 6 with
 one local rule, and it fails safe: the cost of a false positive is an
-exit 2 that a human resolves.
+exit 3 that a human resolves.
 
 ## Alternatives Considered
 
