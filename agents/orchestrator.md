@@ -78,6 +78,7 @@ watch.sh 4           # run_in_background: true ONLY while more foreground work r
 #   ci-passed → Reviewer Phase (below)
 #   merged    → legacy Worker flow: cleanup-worktree.sh 4 directly, no Reviewer
 #   failed    → Error Handling (below)
+#   blocked / error / timeout → Error Handling (below)
 #   cancelled → SUSPEND handling (Scheduling below)
 #   watching  → Worker still running, re-invoke: watch.sh 4 (#630)
 ```
@@ -272,7 +273,7 @@ PR: #<pr-number> | Worktree: \`${WORKTREE}\`
 - **Worker unresponsive or timeout** (`watch.sh` returns `timeout`): `send-signal.sh <issue> TERM` → `sleep ${CEKERNEL_TERM_GRACE_PERIOD:-120}` → `health-check.sh <issue>`:
   - Worker still alive → `cleanup-worktree.sh --force <issue>` (kills the session)
   - Worker dead (TERM succeeded but no completion notification) → `cleanup-worktree.sh <issue>` (plain cleanup; the reaper writes the exit record for non-TERMINATED state — ADR-0020 Phase 1)
-- **Worker blocked** (`watch.sh` returns `blocked`): the Worker session is stalled on a permission dialog that nobody can approve headless. `watch.sh` has already written the terminal record (`TERMINATED:blocked`). Stop the session and clean up:
+- **Worker blocked** (`watch.sh` returns `blocked`): the Worker session was stalled on a permission dialog. `watch.sh` has already stopped the session and only then written the terminal record (`TERMINATED:blocked`) — a blocked session can still be approved via `claude attach`, so it is never recorded while alive (#703). Clean up:
 
 ```bash
 # blocked handler: session stop + cleanup (ADR-0020 Phase 1)
@@ -280,6 +281,7 @@ cleanup-worktree.sh <issue>
 source desktop-notify.sh && desktop_notify "cekernel" "Issue #<issue> blocked (permission dialog)" ""
 source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <issue>
 ```
+- **Session could not be stopped** (`watch.sh` returns `error` whose detail says the blocked session could not be stopped, or `cleanup-worktree.sh` exits 1 saying the session is still running): the Worker may still run, so its slot stays held. Do **not** retry cleanup or delete state files. Escalate to a human the same way as Reviewer escalation (desktop notification + issue comment naming the issue and worktree); keep the worktree and lock.
 - **Zombie / hang diagnosis**: `health-check.sh [issue]`; lifecycle logs live in `${CEKERNEL_IPC_DIR}/logs/` (`watch-logs.sh [issue]`) — a long-silent log suggests a hang
 - **CI failure**: the Worker retries up to `CEKERNEL_CI_MAX_RETRIES`, then reports `failed` — escalate to human
 - **Reviewer failure** (API outage, Agent tool error, `failed`, unrecognized line, or SECURITY WARNING in subagent result): treat as escalation (above)

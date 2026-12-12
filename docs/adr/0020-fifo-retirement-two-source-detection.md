@@ -3,6 +3,7 @@
 ## Status
 
 Accepted
+Amended by [Amendment 1](#amendment-1-2026-12-12-stop-before-recording-blocked) (stop before recording `blocked`, #703).
 
 ## Context
 
@@ -259,3 +260,56 @@ whose latency budget is 1000× the poll interval is ornament. The OS analogy is
 kept where it matters (kernel accounting for liveness, exit records for
 semantics) and consciously re-drawn where it was cosmetic (the pipe). The analogy
 serves the design, not the reverse.
+
+## Amendment 1 (2026-12-12): Stop before recording `blocked`
+
+The Decision recorded `blocked` as `TERMINATED` while the session was still
+alive, on the premise that nobody approves a dialog headless. That premise is
+false. A background session's permission prompt is answered by attaching to it
+(`claude attach`, or `→` in agent view), on any backend. The TLA+ PoC (#699,
+`spec/tla/WorkerLifecycle.tla`, `WorkerLifecycleAttach.cfg`) found two
+consequences (#703):
+
+- **`TerminatedIsFinal` is violated.** A Worker approved after `watch.sh`
+  wrote `TERMINATED:blocked` resumes and overwrites the record with `RUNNING`.
+- **`WithinLimit` is violated.** `cleanup-worktree.sh` ignored a failed
+  `claude stop` and deleted the state file, which freed the slot. With
+  `CEKERNEL_KEEP_WORKTREE=true`, the surviving Worker re-created its state
+  file next to a newly spawned Worker.
+
+The same failed-stop path can also resurrect a state file after a
+`--force` cleanup when no human approves anything (`NoResurrection`): a
+script already running when the stop is issued still writes its state.
+
+**Decision**: the asymmetric row is removed. A non-`TERMINATED` state file
+must mean "the session may still run":
+
+1. **Kill-then-record.** On a `blocked` verdict, `watch.sh` stops the session
+   first and writes `TERMINATED:blocked` only once the stop is confirmed
+   (verdict `done`/`stopped`/`not-listed`). If the Worker completed in the
+   meantime (approved, then finished), its own `TERMINATED` record is kept
+   (write-once).
+2. **No record without a confirmed stop.** If the session survives the stop,
+   or the stop cannot be verified, `watch.sh` writes nothing. It returns
+   `error`, and the slot stays held.
+3. **Cleanup confirms the stop.** `cleanup-worktree.sh` stops each session of
+   the issue and refuses to reap, exiting 1 with the state file and worktree
+   kept, when one verifiably survives. This applies even with `--force`. An
+   unverifiable stop (query failure) warns and proceeds, because cleanup is a
+   deliberate Orchestrator decision.
+
+The Orchestrator escalates both refusals to a human (orchestrator.md).
+`backend_stop_confirm` (backend-adapter.sh) is the shared mechanism. It
+reports `stopped`, `survived` or `unverified`, and each caller keeps its own
+degradation policy (ADR-0018).
+
+TLC compared the candidates (#703): a guard on the write side alone keeps a
+TOCTOU window; kill-then-record alone leaves the failed-stop path open;
+escalating on stop failure alone still frees the slot while the session is
+alive. Only kill-then-record combined with escalation on stop failure
+satisfies `TerminatedIsFinal`, `ResultPreserved`, `NoResurrection` and
+`WithinLimit` (`WorkerLifecycleFixed.cfg`).
+
+Unattended supervision (`claude_bg_wait_terminal`, used by cron and at) keeps
+treating `blocked` as terminal. No slot accounting depends on it.
+
