@@ -1238,7 +1238,8 @@ cmd_gc() {
         if [[ "$dry_run" -eq 1 ]]; then
           echo "[dry-run] would release lock: issue #${sweep_issue} (${sweep_root})" >&2
         else
-          issue_lock_release "$sweep_root" "$sweep_issue"
+          issue_lock_release_stale "$sweep_root" "$sweep_issue" || \
+            echo "gc: lock for issue #${sweep_issue} is being reclaimed — left in place" >&2
         fi
         cleaned=$((cleaned + 1))
       fi

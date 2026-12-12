@@ -8,6 +8,9 @@
 #   issue_lock_release <repo-path> <issue-number>  — Release lock
 #   issue_lock_check <repo-path> <issue-number>    — Check lock state (0=locked, 1=unlocked or stale)
 #   issue_lock_exists <repo-path> <issue-number>   — 0 if a lock exists, whatever its holder's liveness
+#   issue_lock_holder <repo-path> <issue-number>   — Echo the current holder (exit 1 if no lock)
+#   issue_lock_release_stale <repo-path> <issue-number> — Release regardless of liveness, guarded
+#                                                    against an in-flight reclaim (gc sweep)
 #   issue_lock_update_pid <repo-path> <issue-number> <new-pid> — Hand an existing lock to a new holder
 #   issue_lock_repo_hash <repo-path>               — Return short hash for repo path
 #
@@ -197,6 +200,37 @@ issue_lock_exists() {
   local base
   base=$(_issue_lock_base "$repo_path" "$issue_number")
   [[ -L "${base}.holder" || -d "${base}.lock" ]]
+}
+
+# issue_lock_holder <repo-path> <issue-number>
+# Echo the holder of the current (symlink) lock; exit 1 when there is none.
+issue_lock_holder() {
+  local repo_path="${1:?Usage: issue_lock_holder <repo-path> <issue-number>}"
+  local issue_number="${2:?Usage: issue_lock_holder <repo-path> <issue-number>}"
+
+  local base
+  base=$(_issue_lock_base "$repo_path" "$issue_number")
+  readlink "${base}.holder" 2>/dev/null
+}
+
+# issue_lock_release_stale <repo-path> <issue-number>
+# Release a lock on behalf of someone other than its owner (orchctl gc's
+# PR-state sweep), whatever the holder's liveness. Uses the guarded
+# compare-and-delete: if another process is reclaiming the lock right now
+# (its reap guard exists), leave it — exit 1. Legacy locks are released
+# directly (transitional).
+issue_lock_release_stale() {
+  local repo_path="${1:?Usage: issue_lock_release_stale <repo-path> <issue-number>}"
+  local issue_number="${2:?Usage: issue_lock_release_stale <repo-path> <issue-number>}"
+
+  local base
+  base=$(_issue_lock_base "$repo_path" "$issue_number")
+  rm -f "${base}.lock/pid"
+  rmdir "${base}.lock" 2>/dev/null || true
+
+  local holder
+  holder=$(readlink "${base}.holder" 2>/dev/null) || return 0
+  _issue_lock_reap "${base}.holder" "$holder"
 }
 
 issue_lock_check() {
