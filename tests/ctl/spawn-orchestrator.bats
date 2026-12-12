@@ -246,7 +246,7 @@ enqueue_capture() {
 # second --settings replaces the first entirely (verified v2.1.346), so
 # exactly one merged settings file must be passed.
 
-# settings_path_from_argv — the value of the single --settings flag.
+# settings_paths_from_argv — the value(s) of every --settings flag.
 settings_paths_from_argv() {
   local argv
   argv=$(cat "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log")
@@ -296,4 +296,19 @@ settings_paths_from_argv() {
   run_spawn "test prompt"
   assert_eq "invalid JSON fails" "1" "$status"
   assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+}
+
+@test "spawn writes the merged settings file readable only by the owner" {
+  enqueue_capture
+  local user_settings="${BATS_TEST_TMPDIR}/user-settings.json"
+  printf '%s\n' '{"env":{"API_KEY":"secret"}}' > "$user_settings"
+  export CEKERNEL_CLAUDE_SETTINGS="$user_settings"
+  umask 022
+  run_spawn "test prompt"
+  assert_eq "exit status" "0" "$status"
+
+  local path mode
+  path=$(settings_paths_from_argv)
+  mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
+  assert_eq "owner-only mode" "600" "$mode"
 }
