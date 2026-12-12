@@ -379,6 +379,27 @@ lock_artifact() {
   assert_dir_exists "fresh guard kept (reclaim may be in flight)" "$fresh_guard"
 }
 
+@test "gc reclaims a dead holder's lock in one run when its orphaned guard has expired" {
+  holder_lock 86 99999999
+  local old_guard
+  old_guard=$(lock_artifact "86.holder.reap.99999999")
+  mkdir -p "$old_guard"
+  touch -t 202001010000 "$old_guard"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 86
+  assert_eq "stale lock removed in the same run" "1" "$status"
+}
+
+@test "gc leaves a dead holder's lock to an in-flight reclaimer (fresh guard)" {
+  holder_lock 87 99999999
+  mkdir -p "$(lock_artifact "87.holder.reap.99999999")"
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  run holder_lock_exists 87
+  assert_eq "lock left to the reclaimer" "0" "$status"
+}
+
 @test "gc expires a leftover holder-update temp older than 600s" {
   holder_lock 85 "$$"
   local old_tmp
