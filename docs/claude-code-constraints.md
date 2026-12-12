@@ -64,7 +64,8 @@ the spawned process's environment keeps Bash calls truly in the foreground.
   but must not replace phase-boundary checks as the reliable baseline
 - Design with the assumption that background notifications may be delayed or missed
 - Orchestrators keep `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` under
-  `--bg` (ADR-0016 Phase 2; spawn-orchestrator.sh sets it): turn end no
+  `--bg` (ADR-0016 Phase 2; spawn-orchestrator.sh passes it in the
+  session's `--settings` `env`, #702): turn end no
   longer kills the process — the session lingers in `done` — but whether
   a background-task completion notification re-invokes a `done` session
   is **unverified**. Without re-invocation, an auto-detached wait becomes
@@ -82,10 +83,20 @@ the spawned process's environment keeps Bash calls truly in the foreground.
   `claude --bg` (#688): no daemon carries any run's `CEKERNEL_*`, and
   sessions resolve it exclusively via env.sh / `.cekernel-env` (#652).
   The prompt remains the authoritative channel: agent
-  definitions instruct a startup check against prompt values. Treat
-  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` as defense-in-depth, not a
-  guarantee — the agent-level "foreground watch" instructions in
-  orchestrator.md remain the reliable baseline
+  definitions instruct a startup check against prompt values.
+- **Session env that must reach the harness travels in `--settings`**
+  (verified 2026-12-12, v2.1.346, #702). With the daemon already running
+  without it, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` exported by the
+  caller did NOT reach the session (`printenv` empty, Bash offered
+  `run_in_background`); the same value in `--settings '{"env":{...}}'`
+  did (also with `--plugin-dir`). **A second `--settings` replaces the
+  first entirely** (keys absent from the second, such as `permissions`,
+  are lost), so a spawn must pass exactly one merged settings file.
+  spawn-orchestrator.sh merges `CEKERNEL_CLAUDE_SETTINGS` with the env
+  into `${CEKERNEL_IPC_DIR}/orchestrator.settings.json`. The
+  "foreground watch" instructions in orchestrator.md stay as the
+  agent-level baseline. `--bare` with `--settings` env is unverified
+  (needs API-key auth)
 
 **References**:
 [anthropics/claude-code#21048](https://github.com/anthropics/claude-code/issues/21048),
