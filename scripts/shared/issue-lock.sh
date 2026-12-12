@@ -4,13 +4,19 @@
 # Usage: source issue-lock.sh
 #
 # Functions:
-#   issue_lock_acquire <repo-path> <issue-number>  — Acquire lock (mkdir-based, PID written, stale detection)
+#   issue_lock_acquire <repo-path> <issue-number>  — Acquire lock ($$ as holder; reclaims a dead holder's lock)
 #   issue_lock_release <repo-path> <issue-number>  — Release lock
-#   issue_lock_check <repo-path> <issue-number>    — Check lock state (0=locked, 1=unlocked)
-#   issue_lock_update_pid <repo-path> <issue-number> <new-pid> — Update PID in existing lock
+#   issue_lock_check <repo-path> <issue-number>    — Check lock state (0=locked, 1=unlocked or stale)
+#   issue_lock_exists <repo-path> <issue-number>   — 0 if a lock exists, whatever its holder's liveness
+#   issue_lock_update_pid <repo-path> <issue-number> <new-pid> — Hand an existing lock to a new holder
 #   issue_lock_repo_hash <repo-path>               — Return short hash for repo path
 #
-# Lock path: ${CEKERNEL_VAR_DIR}/locks/<repo-hash>/<issue-number>.lock/
+# Lock path: ${CEKERNEL_VAR_DIR}/locks/<repo-hash>/<issue-number>.holder
+#   A symlink whose target is the holder (PID or session token), so the
+#   lock and its holder are published atomically (ADR-0005 Amendment 2).
+#   <issue-number>.holder.reap.<holder>/ — short-lived stale-reclaim guard.
+#   <issue-number>.lock/pid — legacy directory lock, honored while its
+#   holder is alive (transitional; removed in the next major release).
 #
 # Environment variables (overridable for testing):
 #   CEKERNEL_VAR_DIR — Base directory (default: $HOME/.local/var/cekernel)
@@ -51,10 +57,10 @@ issue_lock_repo_hash() {
 _issue_lock_holder_alive() {
   local holder="$1"
 
-  # Empty holder = corrupt/partial write (pid files are always written
-  # with content). Guard it here: an empty token would fall into the
-  # session path below where a prefix match on "" matches EVERY session
-  # (#573).
+  # Empty holder = corrupt/partial write of a legacy pid file (a symlink
+  # holder is never empty). Guard it here: an empty token would fall into
+  # the session path below where a prefix match on "" matches EVERY
+  # session (#573).
   if [[ -z "$holder" ]]; then
     return 1
   fi
