@@ -346,3 +346,44 @@ commit_settings() {
   assert_eq "lock holder unchanged" "$$" "$(lock_holder)"
   assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
 }
+
+# ── Fresh spawn must not destroy a preserved worktree (#706) ──
+# A lock "retained" across ci-passed / escalation (or released by a
+# SUSPEND) names a Worker that has already exited, so another Orchestrator
+# can reclaim it as stale and fresh-spawn the issue. The stale-worktree
+# cleanup must then refuse to delete a worktree that holds work.
+
+WT42="issue/42-test-issue"
+
+@test "fresh spawn refuses to delete an existing worktree with commits ahead of base" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "work in progress"
+  local head
+  head=$(git -C "$wt" rev-parse HEAD)
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 2" "2" "$status"
+  assert_match "explains the preserved worktree" "preserved" "$output"
+  assert_eq "worktree and its commit kept" "$head" "$(git -C "$wt" rev-parse HEAD)"
+}
+
+@test "fresh spawn refuses to delete an existing worktree with a checkpoint" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  echo "# checkpoint" > "${wt}/.cekernel-checkpoint.md"
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 2" "2" "$status"
+  assert_file_exists "checkpoint kept" "${wt}/.cekernel-checkpoint.md"
+}
+
+@test "fresh spawn still replaces a stale worktree that holds no work" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  # Pristine leftover (e.g. a failed spawn): no commits, no checkpoint
+  run_spawn
+  assert_eq "fresh spawn replaces it" "0" "$status"
+}
