@@ -4,6 +4,7 @@
 
 Accepted — Amends the interface defined in ADR-0001.
 Amended by [Amendment 1](#amendment-1-2026-07-07-opaque-session-token-handles-under-adr-0016-delegation) (opaque session-token handles, ADR-0016 Phase 1).
+Amended by [Amendment 2](#amendment-2-2026-12-12-atomic-symlink-issue-lock) (atomic symlink issue lock, #701).
 
 ## Context
 
@@ -257,3 +258,108 @@ locally-forked workers. Under delegation, child-process containment is the
 daemon's responsibility; `claude stop` terminates the session and its
 processes. ADR-0003's KILL semantics for headless become "stop the
 session".
+
+## Amendment 2 (2026-12-12): Atomic symlink issue lock
+
+Amendment 1 made the issue-lock holder an opaque session token. The lock
+itself stayed a directory, `locks/<hash>/<N>.lock/`, holding a `pid` file.
+Stale reclaim works in three steps: decide the holder is dead, delete the
+lock, then re-create it. These steps are not atomic. The TLA+ PoC (#699,
+`spec/tla/IssueLock.tla`) and a bats reproduction found four paths by which
+two acquirers both return success (#701):
+
+| # | Path | Window |
+|---|---|---|
+| 1 | A reclaims a stale lock. B, still holding the old dead holder it read earlier, then deletes A's fresh lock and takes it | `claude agents --json` latency (wide) |
+| 2 | B passes `[[ -f pid ]]`, A deletes `pid` before B's `cat`, and B reads `""`, which counts as dead (#573 guard) | ms |
+| 3 | With **no** stale lock: A's `mkdir` succeeds and `>` truncates `pid`. B reads the empty holder, judges it dead and steals A's live lock. `issue_lock_update_pid` reopens the same window on every spawn | µs |
+| 4 | A's `mkdir` succeeds, a concurrent `rmdir` removes the directory, and `echo > pid` fails. The function still returns 0, because `set -e` is suspended inside `if ! issue_lock_acquire` | follows 1 and 2 |
+
+Paths 2 and 3 share a root cause: an empty `pid` cannot be told apart from
+a write in progress.
+
+### Decision
+
+The lock becomes a **symlink whose target is the holder**. symlink(2)
+publishes the lock and its holder in one atomic step, so an
+"empty holder" state never exists.
+
+| Operation | Implementation |
+|---|---|
+| Acquire | `ln -sn "$$" "$lock"` (fails if `$lock` exists) |
+| Read holder | `holder=$(readlink "$lock")`. If the lock vanished, retry the acquire from the top |
+| Update holder (`issue_lock_update_pid`) | `ln -sn "$new" "$tmp" && mv -f "$tmp" "$lock"` (rename(2) replaces the lock atomically). Fails if no lock exists |
+| Release | `rm -f "$lock"` (owner only, as before) |
+| Reclaim a stale lock with dead holder `H` | `mkdir "$lock.reap.$H"` (guard) → re-read the holder → **only if it is still `H`**: `rm -f "$lock"` then `ln -sn "$$" "$lock"` → `rmdir` the guard |
+
+While the lock points at `H` and a reclaimer holds `reap.H`, nobody else
+can change the lock:
+
+- `ln -sn` fails on an existing lock.
+- Any other reclaimer of `H` is excluded by the guard.
+- `H` itself is dead.
+
+This closes paths 1 and 2. If the guard `mkdir` fails, another reclaimer is
+active, and the acquire returns 1. An acquire that cannot publish its own
+holder never returns 0, which closes path 4.
+
+**Naming**: the lock path changes from `<N>.lock` (a directory) to
+`<N>.holder` (a symlink). The name cannot be reused, because
+`ln -s target <existing-dir>` creates the link *inside* the directory and
+succeeds. A legacy lock left at the old name would therefore make the new
+acquire report success without excluding anyone.
+
+**Legacy locks (migration)**: `acquire` and `check` also look for a legacy
+`<N>.lock/pid`. If its holder is alive, `acquire` refuses and `check`
+reports locked. If its holder is dead, they ignore it, and `orchctl gc`
+removes it. This check is not atomic against a process still running the
+old version. That is accepted as a transitional gap for the window in
+which old and new plugin versions run side by side. The legacy check is
+removed in the next major release.
+
+**Leftover guards**: a reclaimer that dies while holding `reap.H` leaves
+the lock pointing at the dead `H`. No one can reclaim it, so the failure
+mode is a stall, not a duplicate Worker (fail-safe). `orchctl gc` removes
+`*.reap.*` guards older than a fixed age (600 s; a guard normally lives
+for milliseconds). `gc`'s own stale-lock sweep goes through the same
+guarded reclaim instead of its current "judge, then delete" loop.
+
+### Assumptions
+
+- **Holder values are never reused.** Session tokens satisfy this. `$$` is
+  the holder only between acquire and `issue_lock_update_pid`, so PID
+  reuse remains a theoretical risk during that short window.
+- **Holder values are dangling symlink targets** (tokens and PIDs, never
+  an existing path). `ln` and `mv` follow a destination that is a symlink
+  to a directory; `-n` on `ln` and the dangling target keep them from
+  doing so.
+- **Portability**: `ln -sn`, `readlink` (without `-f`) and `mv -f` exist in
+  both GNU and BSD userland. Behavior is verified on GNU/Linux. On macOS,
+  it is to be verified before release, as a feasibility check.
+
+### Verification
+
+`spec/tla/IssueLockFixed.tla` models the design at one file operation per
+step, including the holder update and `spawn.sh` exiting (`$$` becomes
+dead). TLC finds no violation of `MutualExclusion` or `LockNamesOwner` for
+two and three acquirers, with or without an initial stale lock (up to
+1,579 distinct states). Mutation checks confirm that both the re-read and
+the guard are necessary: removing either one reintroduces a violation.
+
+### Alternatives considered
+
+- **Atomic directory rename** (prepare `tmp/pid`, then `mv tmp <N>.lock`):
+  `mv` into an existing directory moves the source *inside* it instead of
+  failing. Avoiding that needs GNU `mv -T`, which BSD `mv` lacks.
+- **Re-read the holder before deleting**: this narrows path 1 but leaves a
+  TOCTOU window open, and it does nothing for paths 3 and 4.
+- **Treat an empty holder as "being written" (alive)**: this conflicts with
+  #573, where an empty `pid` means a corrupt write that must not keep a
+  lock alive forever. With atomic publication, an empty holder cannot
+  occur, so the question disappears.
+
+### Rollout
+
+1. `issue-lock.sh` (this amendment's mechanism and legacy handling), with
+   tests.
+2. `orchctl gc`: guarded stale reclaim, guard expiry, legacy-lock cleanup.

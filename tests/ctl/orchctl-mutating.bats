@@ -999,15 +999,17 @@ make_sweep_repo() {
 
 # Create an issue lock for $1 with a LIVE holder ($$) — the escalation
 # case: section-2's holder-liveness gc must NOT free it; only the
-# PR-state sweep may. Sets: SWEEP_LOCK
+# PR-state sweep may. Sets: SWEEP_ISSUE
 make_sweep_lock() {
   local issue="$1"
   source "${CEKERNEL_DIR}/scripts/shared/issue-lock.sh"
-  local hash
-  hash=$(issue_lock_repo_hash "$SWEEP_ROOT")
-  SWEEP_LOCK="${CEKERNEL_VAR_DIR}/locks/${hash}/${issue}.lock"
-  mkdir -p "$SWEEP_LOCK"
-  echo "$$" > "${SWEEP_LOCK}/pid"
+  issue_lock_acquire "$SWEEP_ROOT" "$issue"   # holder: this live process
+  SWEEP_ISSUE="$issue"
+}
+
+# sweep_lock_exists — exit 0 while the sweep lock exists (any holder)
+sweep_lock_exists() {
+  issue_lock_exists "$SWEEP_ROOT" "$SWEEP_ISSUE"
 }
 
 run_gc_in_repo() {
@@ -1027,7 +1029,8 @@ run_gc_in_repo() {
   assert_not_exists "worktree removed" "$SWEEP_WT"
   assert_eq "local branch deleted" "" \
     "$(git -C "$SWEEP_REPO" branch --list "$SWEEP_BRANCH")"
-  assert_not_exists "lock released despite live holder" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock released despite live holder" "1" "$status"
 }
 
 @test "gc sweep reclaims worktree when PR is closed (rejected disposition)" {
@@ -1048,7 +1051,8 @@ run_gc_in_repo() {
   run_gc_in_repo
   assert_eq "gc exit 0" "0" "$status"
   assert_dir_exists "worktree preserved (open PR = disposition pending)" "$SWEEP_WT"
-  assert_dir_exists "lock preserved" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock preserved" "0" "$status"
 }
 
 @test "gc sweep preserves worktree and lock when gh fails (cannot verify)" {
@@ -1059,7 +1063,8 @@ run_gc_in_repo() {
   run_gc_in_repo
   assert_eq "gc exit 0 despite gh failure" "0" "$status"
   assert_dir_exists "worktree preserved (gh failed → never reap on doubt)" "$SWEEP_WT"
-  assert_dir_exists "lock preserved" "$SWEEP_LOCK"
+  run sweep_lock_exists
+  assert_eq "lock preserved" "0" "$status"
 }
 
 @test "gc sweep preserves worktree when no PR exists for the branch" {
@@ -1091,7 +1096,8 @@ run_gc_in_repo() {
   run_gc_in_repo --dry-run
   assert_eq "gc exit 0" "0" "$status"
   assert_dir_exists "worktree preserved in dry-run" "$SWEEP_WT"
-  assert_dir_exists "lock preserved in dry-run" "$SWEEP_LOCK"
   assert_match "dry-run names the worktree" "would reclaim worktree" "$output"
   assert_match "dry-run names the lock" "would release lock" "$output"
+  run sweep_lock_exists
+  assert_eq "lock preserved in dry-run" "0" "$status"
 }
