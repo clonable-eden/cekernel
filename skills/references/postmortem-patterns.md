@@ -112,6 +112,7 @@ Patterns are organized by category. Each has:
 - **Class**: 1
 - **Example**: [#340], [#335] — Neither initial Worker session wrote a checkpoint, forcing resumed Workers to reconstruct context from PR comments and git log
 - **Exclusion**: The `no checkpoint file found` message during a `--resume` spawn after `changes-requested` is expected behavior. Checkpoints are only written when a Worker receives a SUSPEND signal, so a Worker that completed normally will not have a checkpoint file. This message during a changes-requested re-spawn (via `spawn-worker.sh --resume`) should be excluded from detection.
+  Likewise exclude an **interrupted resume** (#712): a preemption victim that did not reach a phase boundary within the grace period is stopped without a checkpoint and its worktree is kept, so the resumed Worker continues from the worktree state (commits ahead of the base, uncommitted changes, an existing PR) and posts a Resume Plan instead of an Execution Plan. Inspecting the worktree and the existing PR there is expected, not context reconstruction. Still detect a Worker that stopped on the SUSPEND signal (`cancelled` with detail `SUSPEND signal received`) yet left no checkpoint — that is a real deviation.
 
 ### Reviewer not following linked documents
 - **Detect**: Reviewer reading CLAUDE.md but not following `Read` instructions for linked documents (unix-philosophy.md, tdd.md, etc.)
