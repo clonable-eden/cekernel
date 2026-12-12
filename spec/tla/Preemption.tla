@@ -187,7 +187,9 @@ Complete(i) ==
          [] res[i] = "susp" ->     \* do NOT clean up a suspended Worker
               /\ ostat' = [ostat EXCEPT ![i] = "suspended"]
               /\ UNCHANGED <<sf, sig>>
-         [] res[i] = "term" /\ Fix704 ->   \* "Cancelled by TERM": escalate
+         [] res[i] = "term" /\ Fix704 ->   \* "Cancelled by TERM": escalate.
+                                           \* Unreachable here: Fix704 sends
+                                           \* no TERM. Kept as the procedure.
               /\ ostat' = [ostat EXCEPT ![i] = "escalated"]
               /\ UNCHANGED <<sf, sig>>
          [] res[i] = "term" /\ ~Fix704 ->  \* under-specified before #704
@@ -239,7 +241,11 @@ GraceAfterTerm ==
 \* Stops the session (confirmed, #703), removes the state and signal files
 \* (slot freed), keeps the worktree and the lock file (its holder is now
 \* dead; --resume reclaims it). The victim joins the Suspended list and is
-\* no longer watched. Runs whatever the Worker did since the re-check.
+\* no longer watched. Runs whatever the Worker did since the re-check,
+\* even if it reached merged (ci-passed) in that window: the victim is
+\* still marked suspended, and its next run restarts at wph = 0. The real
+\* Worker would continue from the existing PR (interrupted resume); the
+\* abstraction only adds work, so liveness conclusions are unaffected.
 StopVictim ==
     /\ opc = "stopping"
     /\ ws' = [ws EXCEPT ![Victim] = "exited"]
