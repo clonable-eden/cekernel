@@ -21,6 +21,7 @@ setup() {
 
   mock_bin java '
 echo "$*" >> "${TLC_STAGE}/argv.log"
+pwd > "${TLC_STAGE}/cwd.log"
 cfg=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -142,6 +143,7 @@ run_check() {
   assert_match "uses the jar" "-cp ${JAR} tlc2.TLC" "$argv"
   assert_match "single worker" "-workers 1 " "$argv"
   assert_match "config then module" "-config IssueLockFixed.cfg IssueLockFixed$" "$argv"
+  assert_eq "runs in the manifest directory" "$(cd "$SPEC" && pwd)" "$(cat "${TLC_STAGE}/cwd.log")"
 }
 
 @test "malformed manifest lines exit 2" {
