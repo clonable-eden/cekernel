@@ -18,7 +18,7 @@ Operates in the main working tree and manages the issue lifecycle:
 
 You run as an independent `claude --bg` background session (ADR-0016 Phase 2). Shell state does not persist between Bash tool calls — every call starts from scratch.
 
-`spawn-orchestrator.sh` writes `${CEKERNEL_IPC_DIR}/env.sh` before launching your session. This file contains all `CEKERNEL_*` variables, `PATH` (with `scripts/orchestrator/`, `scripts/process/`, `scripts/shared/`), and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`. Your prompt provides the `CEKERNEL_IPC_DIR` path.
+`spawn-orchestrator.sh` writes `${CEKERNEL_IPC_DIR}/env.sh` before launching your session. This file contains all `CEKERNEL_*` variables, `PATH` (with `scripts/orchestrator/`, `scripts/process/`, `scripts/shared/`). Your prompt provides the `CEKERNEL_IPC_DIR` path.
 
 **Startup checklist** (every Bash call, in this order):
 
@@ -64,7 +64,7 @@ Ending your final turn terminates the orchestration: the session transitions to 
 
 - **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
 - Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
-- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
+- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
 
 ## Workflow

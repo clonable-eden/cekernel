@@ -40,7 +40,11 @@ CONSTANTS
     MaxChildren,    \* CEKERNEL_MAX_ORCH_CHILDREN
     Phases,         \* phase boundaries per Worker run (implement, PR, CI)
     Fix700,         \* TRUE: spawn.sh --resume acquires the lock if absent
-    Fix704          \* TRUE: keep a victim that did not suspend in time
+    Fix704,         \* TRUE: keep a victim that did not suspend in time
+    Mutation        \* "none", or "noSlotGuard": spawn.sh skips the
+                    \* CEKERNEL_MAX_ORCH_CHILDREN check (ADR-0022 witness)
+
+ASSUME Mutation \in {"none", "noSlotGuard"}
 
 Issues == {1, 2}
 Victim == 1
@@ -153,10 +157,13 @@ StartWorker(i) ==
     /\ lock' = [lock EXCEPT ![i] = TRUE]
     /\ ostat' = [ostat EXCEPT ![i] = "running"]
 
+\* spawn.sh slot guard: exit 2 at the limit.
+SlotFree == Mutation = "noSlotGuard" \/ Cardinality(Active) < MaxChildren
+
 \* spawn-worker.sh <issue>
 SpawnFresh(i) ==
     /\ Idle /\ arrived[i] /\ ostat[i] = "queued" /\ MayServe(i)
-    /\ Cardinality(Active) < MaxChildren
+    /\ SlotFree
     /\ ~lock[i]
     /\ StartWorker(i)
     /\ UNCHANGED <<sig, arrived, preempted, opc>>
@@ -164,7 +171,7 @@ SpawnFresh(i) ==
 \* spawn-worker.sh --resume <issue>
 Resume(i) ==
     /\ Idle /\ ostat[i] = "suspended" /\ MayServe(i)
-    /\ Cardinality(Active) < MaxChildren
+    /\ SlotFree
     /\ IF lock[i] \/ Fix700
          THEN /\ StartWorker(i)
               /\ UNCHANGED <<sig, arrived, preempted, opc>>

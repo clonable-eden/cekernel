@@ -49,6 +49,7 @@ spec/tla/check.sh --jar /path/to/tla2tools.jar
 | `IssueLock` | `IssueLockStale.cfg` | current lock, stale lock at start | **violation** (`MutualExclusion`, #701 ①④) | 238 |
 | `IssueLockFixed` | `IssueLockFixed.cfg` | symlink lock (#701 candidate) | holds | 27 |
 | `IssueLockFixed` | `IssueLockFixedStale.cfg` | same, stale lock at start | holds | 118 |
+| `IssueLockFixed` | `IssueLockFixedStale{NoGuard,NoRecheck}{MutualExclusion,LockNamesOwner}.cfg` (4 configs) | same as `IssueLockFixedStale`, with the reap guard or the re-read disabled (`Mutation`), one property each | **violation** of the checked property | 117–156 |
 | `WorkerLifecycle` | `WorkerLifecycle.cfg` | current, headless, worktree removed | **violation** (`NoResurrection`) | 194 |
 | `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | current, dialog approvable, `KEEP_WORKTREE=true` | **violation** (`NoResurrection`, #703) | 205 |
 | `WorkerLifecycle` | `WorkerLifecycleAttachWithinLimit.cfg` | same as `WorkerLifecycleAttach`, `WithinLimit` only | **violation** (`WithinLimit`, #703 slot overflow) | 366 |
@@ -58,6 +59,7 @@ spec/tla/check.sh --jar /path/to/tla2tools.jar
 | `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
 | `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
 | `Preemption` | `PreemptionFix704.cfg` | #700 + #704 fixes | holds | 191 |
+| `Preemption` | `PreemptionFix704NoSlotGuard.cfg` | same, with the `spawn.sh` slot guard disabled (`Mutation`), `WithinLimit` only | **violation** (`WithinLimit`) | 7 |
 
 The models are small: two acquirers or Workers (three for the lock fix),
 two issues, and `MaxChildren = 1`. Small bounds find most interleaving bugs.
@@ -69,7 +71,7 @@ These hold for every slice unless a slice says otherwise.
 
 | Assumption | Basis | Consequence if false |
 |---|---|---|
-| A single Orchestrator runs its scripts **sequentially** | Bash tool calls run sequentially ([agent-loop docs](https://code.claude.com/docs/en/agent-sdk/agent-loop.md), and observed directly). `spawn-orchestrator.sh` sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. Whether that env var reaches the session is **unverified** (#702) | Hypotheses A and H (concurrent `spawn.sh` in one session) become reachable |
+| A single Orchestrator runs its scripts **sequentially** | Bash tool calls run sequentially ([agent-loop docs](https://code.claude.com/docs/en/agent-sdk/agent-loop.md), and observed directly). `spawn-orchestrator.sh` passes `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in the session's `--settings` `env`, which reaches the session regardless of daemon state (verified v2.1.346, #702; the `--bare` path is unverified) | Hypotheses A and H (concurrent `spawn.sh` in one session) become reachable |
 | Different Orchestrators (sessions) run concurrently | `/dispatch`, `/cron`, and manual `/orchestrate` can overlap | Used by the lock model, since the lock is global per repo × issue |
 | One filesystem operation is one atomic step where a race was suspected | Lock (`mkdir`, `cat`, `rm`, `rmdir`, `>` split into truncate + write), `watch.sh` re-read/write, Worker state write (check + `mv`) | Coarser steps hide races. The `NoResurrection` violation in `WorkerLifecycle.cfg` only appeared after the Worker write was split into two steps |
 | Windows of a few milliseconds between two writes by the same script are excluded when they race an LLM step that takes seconds | Hypothesis G (`spawn.sh` READY overwriting a Worker RUNNING) | Recorded as a modeling artifact, not a bug |
