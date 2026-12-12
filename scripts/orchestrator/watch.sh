@@ -140,8 +140,9 @@ watch_one() {
     # Crash/blocked detection: only when a handle file is present (without
     # it, we can't verify the worker). The backend reports the ADR-0018
     # verdict vocabulary; `blocked` (permission-dialog stall) MUST be
-    # surfaced as a distinct result — nobody approves a dialog in a
-    # headless session, so it is terminal.
+    # surfaced as a distinct result. Unattended supervision treats it as
+    # terminal, but a human can still approve it via `claude attach`, so
+    # the session is stopped before it is recorded (#703).
     # Degradation policy (ADR-0018 — the consumer decides): query-failed
     # and unknown-value are retried, then ESCALATED after
     # QUERY_RETRY_MAX consecutive unverifiable polls — never coerced
@@ -162,9 +163,23 @@ watch_one() {
             ;;
           blocked)
             query_failures=0
+            # Kill-then-record (#703): a blocked session can still be
+            # approved via `claude attach`, so it is not dead. Stop it
+            # first; record TERMINATED only once the stop is confirmed.
+            # If it survives (or cannot be verified), hold the slot and
+            # escalate — non-TERMINATED must mean "may still run"
+            # (ADR-0020 slot accounting).
+            local stop_result
+            stop_result=$(backend_stop_confirm "$issue" worker)
+            if [[ "$stop_result" != "stopped" ]]; then
+              result="{\"issue\":${issue},\"result\":\"error\",\"detail\":\"blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone\"}"
+              echo "Error: issue #${issue} blocked session could not be stopped (${stop_result}) — escalating." >&2
+              log_event "$issue" "WORKER_BLOCKED_STOP_FAILED" "issue=#${issue} stop=${stop_result}"
+              break
+            fi
             # ADR-0020 Phase 1: write-once — re-read state before writing.
-            # If already TERMINATED, the Worker completed just before the
-            # backend reported blocked; consume the existing record.
+            # If already TERMINATED, the Worker completed (e.g. approved
+            # via attach) before the stop; consume the existing record.
             state_json=$(worker_state_read "$issue")
             state=$(echo "$state_json" | jq -r '.state')
             if [[ "$state" == "TERMINATED" ]]; then

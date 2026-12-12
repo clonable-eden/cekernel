@@ -64,6 +64,9 @@ teardown() {
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-42.worker"
   mock_claude_enqueue_agents \
     "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  # The blocked session is stopped before it is recorded (#703)
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
 
   run bash "$WATCH_SCRIPT" 42
   assert_eq "watch exits non-zero" "1" "$status"
@@ -234,6 +237,9 @@ teardown() {
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-701.worker"
   mock_claude_enqueue_agents \
     "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  # The blocked session is stopped before it is recorded (#703)
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
 
   run bash "$WATCH_SCRIPT" 701
   assert_eq "watch exits non-zero" "1" "$status"
