@@ -19,7 +19,7 @@
 #   1 — General error
 #   2 — Max concurrent processes reached (CEKERNEL_MAX_ORCH_CHILDREN),
 #       or the issue is held by a live process — wait and retry
-#   3 — Fresh spawn refused: a preserved worktree holds work (#706) —
+#   3 — Fresh spawn refused: a preserved worktree (or branch) holds work (#706) —
 #       needs a human (resume or explicit cleanup); retrying never helps
 set -euo pipefail
 
@@ -169,8 +169,15 @@ if [[ "$RESUME" -eq 0 ]]; then
   if worktree_holds_work "$WORKTREE" "$BRANCH" "$BASE_BRANCH"; then
     _resume_args="--resume"
     [[ -n "$ISSUE_REPO" ]] && _resume_args="${_resume_args} --repo ${ISSUE_REPO}"
-    echo "Error: issue ${ISSUE_REF} has a preserved worktree with work in it: ${WORKTREE}" >&2
-    echo "Resume it (spawn-worker.sh ${_resume_args} ${ISSUE_NUMBER} ${BASE_BRANCH}) or clean it up explicitly (cleanup-worktree.sh ${ISSUE_NUMBER})." >&2
+    if [[ -d "$WORKTREE" ]]; then
+      echo "Error: issue ${ISSUE_REF} has a preserved worktree with work in it: ${WORKTREE}" >&2
+      echo "Resume it (spawn-worker.sh ${_resume_args} ${ISSUE_NUMBER} ${BASE_BRANCH}) or clean it up explicitly (cleanup-worktree.sh ${ISSUE_NUMBER})." >&2
+    else
+      # Only the branch is left (worktree removed by hand): neither resume
+      # nor cleanup-worktree.sh can act on it.
+      echo "Error: issue ${ISSUE_REF} has unmerged commits on branch ${BRANCH} but no worktree." >&2
+      echo "Restore it (git worktree add ${WORKTREE} ${BRANCH}) and resume (spawn-worker.sh ${_resume_args} ${ISSUE_NUMBER} ${BASE_BRANCH}), or discard it (git branch -D ${BRANCH})." >&2
+    fi
     issue_lock_release "$REPO_ROOT" "$ISSUE_NUMBER"
     exit 3
   fi
