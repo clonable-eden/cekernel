@@ -282,7 +282,7 @@ settings_paths_from_argv() {
   assert_eq "background tasks disabled" "1" \
     "$(jq -r '.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' "$paths")"
   assert_eq "user file untouched" '{"apiKeyHelper":"/bin/echo key","env":{"FOO":"bar"}}' \
-    "$(tr -d ' \n' < "$user_settings")"
+    "$(cat "$user_settings")"
 }
 
 @test "spawn fails without spawning when CEKERNEL_CLAUDE_SETTINGS is missing or invalid" {
