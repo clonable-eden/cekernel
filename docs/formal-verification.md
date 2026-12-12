@@ -45,6 +45,7 @@ repository. Every config finishes in a few seconds.
 | `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
 | `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
 | `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
+| `Preemption` | `PreemptionFix704.cfg` | #700 + #704 fixes | holds | 191 |
 
 The models are small: two acquirers or Workers (three for the lock fix),
 two issues, and `MaxChildren = 1`. Small bounds find most interleaving bugs.
@@ -134,7 +135,7 @@ Hypotheses A–J came from reading the code before modeling. #701 paths ②–�
 | #700 | `--resume` acquires the lock if it is absent | `SuspendedEventuallyResumes` holds |
 | #701 | Symlink lock + per-holder reap guard + re-read | `MutualExclusion` and `LockNamesOwner` hold (2 and 3 acquirers, with and without a stale lock). Removing the re-read or the guard brings back a violation |
 | #703 | (b) stop before recording `TERMINATED:blocked` + (c) escalate when `claude stop` fails | All four properties hold. (a), (b), and (c) alone each fail. (a) fails on its own check-then-write race |
-| #704 | — | Not modeled yet |
+| #704 | (c)+(d): a victim still alive after the SUSPEND grace is stopped with its worktree kept and added to the Suspended list (no TERM, no `--force`); `cancelled` by TERM escalates | All four properties hold, including a Worker passing a phase boundary between the re-check and the stop. Without the #700 fix, `SuspendedEventuallyResumes` fails |
 
 ## Method notes
 
@@ -198,10 +199,14 @@ as #700. At that point:
 
 Until then, run TLC locally using the steps above.
 
+**Update (2026-12-12):** the fixes for #700, #701, #703 and #704 are on
+`main`, and the configs that model them (`IssueLockFixed*`,
+`WorkerLifecycleFixed`, `PreemptionFix704`) hold. The conditions above are
+met, but adding TLC to CI still needs the ADR.
+
 ## Out of scope / next slices
 
 - Priority queue and preemption beyond one victim and one urgent issue
 - `/cron` and `/at` schedulers
 - Backend differences beyond the `CanUnblock` abstraction
 - Reviewer subagent flow
-- Modeling the #704 candidate fixes
