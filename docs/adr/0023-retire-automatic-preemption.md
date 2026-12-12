@@ -5,8 +5,8 @@
 Proposed
 
 Supersedes ADR-0008 Decision 3 (Preemption via SUSPEND) and amends
-ADR-0008 Decision 4 (Auto-resume). Resolves #674; closes #732 as not
-planned; makes #733 moot.
+ADR-0008 Decision 4 (Auto-resume: backfill order and termination).
+Resolves #674; closes #732 as not planned; makes #733 moot.
 
 ## Context
 
@@ -39,9 +39,15 @@ non-TERMINATED `worker-*.state` files in its own
 `CEKERNEL_MAX_ORCHESTRATORS` (default 3) Orchestrators run
 concurrently (`envs/README.md`). A critical issue handed to a new
 `/orchestrate` therefore starts at once, in its own slot pool, without
-displacing anyone. The cost is that total concurrency rises above one
-Orchestrator's limit, bounded by `MAX_ORCHESTRATORS ×
-MAX_ORCH_CHILDREN`.
+displacing anyone, as long as fewer than `MAX_ORCHESTRATORS`
+Orchestrators are running. That limit is a soft one: only the skills
+enforce it, through the LLM procedure in
+`skills/references/orchestrator-launch.md` Step C. At the limit,
+`/orchestrate` offers to wait or cancel, and `/dispatch` defers the
+issue. No script reads `CEKERNEL_MAX_ORCHESTRATORS`. The cost is that
+total concurrency rises above one Orchestrator's limit. That total is
+bounded by `MAX_ORCHESTRATORS × MAX_ORCH_CHILDREN` only as far as the
+skills enforce the Orchestrator limit.
 
 **3. Even when triggered, preemption rarely does what it promises.**
 - A Worker consumes SUSPEND only at phase boundaries. In the #704 field
@@ -61,18 +67,36 @@ work buys a benefit that finding 2 already provides.
 
 **What stays in use.** `spawn-worker.sh --resume` also serves the
 changes-requested review loop and crash recovery (`orchctl recover` →
-`resume`), and both stay. `orchctl suspend` and `orchctl resume`, the
-SUSPEND signal, checkpoints (`create-checkpoint.sh`) and the
-interrupted-resume startup mode (`worker.md`) are general mechanisms. A
-human can use them without any automatic policy.
+`resume`), and both stay. The SUSPEND signal (`orchctl suspend`),
+checkpoints (`create-checkpoint.sh`) and the interrupted-resume startup
+mode (`worker.md`) are general mechanisms that do not depend on an
+automatic policy.
+
+**The human resume path is broken.** A Worker that consumes SUSPEND
+checkpoints and runs `notify-complete.sh <issue> cancelled "SUSPEND
+signal received"` (`worker.md`). That records `TERMINATED` with detail
+`cancelled:SUSPEND signal received` (`notify-complete.sh`). `orchctl
+resume` accepts only `SUSPENDED`, or `TERMINATED` with a `crashed*`
+detail. No script ever writes `SUSPENDED`: the state exists only in the
+`worker-state.sh` vocabulary. So `orchctl resume` on a Worker that a
+human suspended always fails with `cannot resume ... in state
+TERMINATED`. Only an Orchestrator that still holds the issue on its
+in-memory Suspended Issues List can resume it today.
 
 **A latent conflict in Auto-Resume.** `orchestrator.md` *Queuing* step 3
 backfills a freed slot "Suspended Issues List first", and a Worker
 suspended by `orchctl suspend` lands on that list. A human-initiated
 suspend is therefore resumed into the very slot it freed, so the suspend
-does nothing while the Orchestrator runs. Under preemption, putting the
-Suspended Issues List first was correct: the victim had been displaced
-by something already running. Under a human yield, it is wrong.
+does nothing while the Orchestrator runs. The exception is another
+suspended issue with a lower nice value, which would be resumed instead.
+Under preemption, putting the Suspended Issues List first was correct:
+the victim had been displaced by something already running. Under a
+human yield, it is wrong.
+
+**A latent gap in termination.** *Queuing* step 4 repeats "until the
+queue is empty and all Workers are terminal". A suspended Worker is
+`TERMINATED` (`cancelled`), so read literally, an Orchestrator may
+finish while issues remain on its Suspended Issues List.
 
 ## Decision
 
@@ -89,38 +113,81 @@ by something already running. Under a human yield, it is wrong.
    its meaning: the queue is still ordered by nice value (ADR-0008
    Decision 1).
 
-3. **SUSPEND is a human-initiated yield.** `orchctl suspend <issue>` means
-   "give this Worker's slot to the queue and resume it later". The
-   Orchestrator:
+3. **SUSPEND is a human-initiated yield.** `orchctl suspend <issue>`
+   means "give this Worker's slot to the queued issues of the same
+   Orchestrator, and resume it afterwards". The freed slot stays with
+   the suspending Orchestrator: slots are per Orchestrator, so it cannot
+   go to another one. The Orchestrator:
    - does not clean up the worktree of a Worker that reports `cancelled` /
      `"SUSPEND signal received"`, and records it on the Suspended Issues
      List (unchanged);
-   - backfills a freed slot from the **queue first** and the Suspended
-     Issues List second, reversing ADR-0008 Decision 4 rule 3, so that a
-     suspended issue resumes when the queue no longer needs its slot;
+   - backfills a freed slot from the **queue first, regardless of nice
+     value**, and from the Suspended Issues List (lowest nice first) only
+     when the queue is empty. This reverses ADR-0008 Decision 4 rule 3.
+     A suspended `critical` issue therefore waits behind a queued `low`
+     one: the human has asked it to step aside;
+   - terminates only when the queue **and the Suspended Issues List** are
+     both empty and all Workers are terminal (*Queuing* step 4 gains the
+     second condition);
    - resumes with `spawn-worker.sh --resume` as before, so the worktree,
      checkpoint and interrupted-resume detection all still apply.
+
+   If the queue is already empty, the suspended issue is resumed into the
+   slot it freed. In that case a suspend amounts to a restart at the next
+   phase boundary with a fresh context. This is accepted as specified
+   behavior, not treated as an error.
 
    A human who wants an issue stopped, not merely deferred, uses
    `orchctl term` or `kill`, as today. SUSPEND remains best-effort: it
    takes effect at the Worker's next phase boundary, which may be many
    minutes away.
 
-4. **Unused configuration is deprecated, not removed.** Nothing reads
+4. **`orchctl resume` accepts a suspended Worker.** `orchctl resume`
+   additionally accepts `TERMINATED` with a detail starting with
+   `cancelled:SUSPEND`, sets it to `READY` and prints the
+   `spawn-worker.sh --resume` command, as it does for `crashed*`. This
+   is the human path for an issue whose Orchestrator has finished or is
+   not the one the human is working with. It is a script change, done
+   with TDD in the implementation. The never-written `SUSPENDED` state
+   is left as is; removing it from the state vocabulary is a separate
+   change.
+
+5. **Unused configuration is deprecated, not removed.** Nothing reads
    `CEKERNEL_MIN_RUNTIME` once Decision 1 lands. It is marked deprecated
    in `envs/README.md`, and removing it is left to the next major version
    (Versioning: removing env vars is a breaking change).
    `CEKERNEL_TERM_GRACE_PERIOD` still governs the TERM escalation on
    timeout (ADR-0008 Decision 2).
 
-5. **The formal model follows the scripts (ADR-0022 drift rule).**
+6. **The formal model follows the scripts (ADR-0022 drift rule).**
    `spec/tla/Preemption.tla` models the Orchestrator-initiated `Preempt`
-   action and its grace-and-stop path. The implementation re-scopes it to
-   a human `Suspend` (an environment action with no Orchestrator stop
-   path) plus the queue-first backfill. It keeps the #700 property
-   `SuspendedEventuallyResumes` guarded, and keeps the `WithinLimit` and
-   `EveryIssueResolved` properties. `docs/formal-verification.md` records
-   the re-scope and keeps the #700/#704 findings as history.
+   action and its grace-and-stop path, both of which Decision 1 removes.
+   The implementation replaces it with a module for the human yield:
+   - `Suspend` is an environment action, bounded to at most one suspend
+     per issue, so that `EveryIssueResolved` is not refuted by endless
+     suspend/resume cycles. There is no Orchestrator stop path.
+   - Backfill is guarded: `Resume` is enabled only when no issue is
+     queued. A safety property states this order, with a mutation
+     witness that resumes first.
+   - `SuspendedEventuallyResumes` (#700) and `EveryIssueResolved` keep
+     same-module witnesses. They are mutations that drop the #700 lock
+     handover and the new termination condition, respectively. They
+     replace the old witnesses, whose counterexamples came from the
+     retired TERM/`--force` path. `WithinLimit` keeps its slot-guard
+     mutation witness.
+   - The `Preemption*.cfg` configs and their manifest lines are removed,
+     with the reason "modelled behavior retired by ADR-0023".
+     `docs/formal-verification.md` keeps the #700/#704 findings as
+     history and maps the new module to the scripts.
+
+   The witnesses above are the intended ones. The implementation must
+   confirm with TLC that each mutation actually violates its property.
+   If one does not, the property is listed as `unguarded` with the
+   reason, rather than kept with a vacuous witness.
+
+7. **ADR-0008 is annotated.** ADR-0008 Decision 3 is marked *Superseded
+   by ADR-0023*, and Decision 4 is marked *Amended by ADR-0023* (the
+   backfill order and the termination condition).
 
 ### UNIX Philosophy Alignment
 
@@ -149,9 +216,13 @@ to yield moves to the human, who has the context the Orchestrator lacks.
 > Rule of Least Surprise: "In interface design, always do the least
 > surprising thing."
 
-`orchctl suspend` today is undone immediately by Auto-Resume, which is
-surprising. After Decision 3 it does what its name says: the issue steps
-aside for queued work and comes back later.
+`orchctl suspend` today is undone immediately by Auto-Resume, and
+`orchctl resume` rejects the Worker it suspended. Both are surprising.
+After Decisions 3 and 4, a suspended issue steps aside for its
+Orchestrator's queued issues and comes back afterwards, and a human can
+resume it with the command named `resume`. When the queue is empty
+there is nothing to step aside for, and the suspend is documented as a
+restart.
 
 ### Platform Constraints
 
@@ -190,9 +261,10 @@ revisited together with that cap.
 Delete the SUSPEND signal, `create-checkpoint.sh`, the checkpoint branch
 of `worker.md` and `orchctl suspend`/`resume`.
 
-Rejected. These mechanisms are small, unit-tested
-(`checkpoint-file.bats`, `send-signal.bats`, `check-signal.bats`) and
-give the human a yield that `term`/`kill` do not. Removing them would
+Rejected. The signal and checkpoint helpers are small and unit-tested
+(`checkpoint-file.bats`, `send-signal.bats`, `check-signal.bats`). With
+the `orchctl resume` fix (Decision 4), they give the human a yield that
+`term`/`kill` do not. Removing them would
 also touch the interrupted-resume path that `--resume` shares with crash
 recovery. The cost of keeping them is low once no automatic policy
 depends on their timing.
@@ -211,7 +283,9 @@ would also keep the Auto-Resume ordering that defeats `orchctl suspend`.
 
 - `orchestrator.md` loses its largest conditional procedure and the
   stop-path edge cases that came with it (#704, #712).
-- `orchctl suspend` becomes meaningful while an Orchestrator runs.
+- `orchctl suspend` becomes meaningful while an Orchestrator has queued
+  issues, and `orchctl resume` works on a suspended Worker.
+- An Orchestrator no longer finishes with suspended issues left behind.
 - #733 has no remaining trigger: the Orchestrator never spawns an issue
   that was absent from its launch prompt.
 - Priority keeps its documented meaning within one Orchestrator's queue.
@@ -219,12 +293,23 @@ would also keep the Auto-Resume ordering that defeats `orchctl suspend`.
 ### Negative
 
 - Total concurrency can exceed one Orchestrator's limit when an urgent
-  issue is started with a new `/orchestrate`. It remains bounded by
-  `MAX_ORCHESTRATORS × MAX_ORCH_CHILDREN`, and each Orchestrator has its
-  own context and cost.
+  issue is started with a new `/orchestrate`. It is bounded by
+  `MAX_ORCHESTRATORS × MAX_ORCH_CHILDREN` only as far as the skills
+  enforce the Orchestrator limit, and each Orchestrator has its own
+  context and cost.
+- A suspended high-priority issue waits behind queued low-priority ones
+  (queue first, regardless of nice). This follows from treating a
+  suspend as an explicit request to step aside.
 - An urgent issue no longer pushes lower-priority work aside
-  automatically. A human who wants that pairs `orchctl suspend` with a
-  new `/orchestrate`.
+  automatically. Suspending a Worker of a busy Orchestrator does not
+  help a new one, because the freed slot belongs to the suspending
+  Orchestrator.
+- When `MAX_ORCHESTRATORS` Orchestrators are already running, the
+  supported urgent path is blocked. `/orchestrate` asks the human to wait
+  or cancel, and `/dispatch` defers the issue. The urgent issue may then
+  wait until an existing Orchestrator finishes, possibly for hours,
+  unless the human raises the limit or stops an Orchestrator. The limit
+  is enforced only by the skills' LLM procedure, not by a script.
 - `CEKERNEL_MIN_RUNTIME` lingers as a deprecated, unread variable until
   the next major version.
 
