@@ -293,7 +293,7 @@ if [[ "$RESUME" -eq 1 ]]; then
     else
       # No SUSPEND checkpoint (e.g. a preemption victim stopped mid-phase):
       # the Worker resumes from the worktree itself (interrupted resume, #712).
-      echo "Note: no checkpoint file found; the Worker resumes from the worktree state (commits, uncommitted changes, an existing PR)." >&2
+      echo "Note: no checkpoint file found; the Worker determines its startup mode from the worktree state (commits, uncommitted changes, an existing PR)." >&2
     fi
   fi
 else
@@ -374,7 +374,7 @@ fi
 if [[ -n "$CUSTOM_PROMPT" ]]; then
   PROMPT="${CUSTOM_PROMPT}"
 elif [[ "$RESUME" -eq 1 ]]; then
-  PROMPT="Resume issue ${ISSUE_REF}. If .cekernel-checkpoint.md exists, read it to understand previous progress; otherwise inspect the worktree (commits ahead of the base, uncommitted changes, an existing PR for the branch). Then continue from where the previous Worker left off.${CROSS_REPO_NOTE} First read the target repository's CLAUDE.md and fully follow its conventions. Follow only the kernel Worker Protocol for lifecycle: implement → create PR → verify CI. When done, run notify-complete.sh ${ISSUE_NUMBER} ci-passed <pr-number>."
+  PROMPT="Resume issue ${ISSUE_REF}. Determine the startup mode per the Worker Protocol (changes-requested marker, then .cekernel-checkpoint.md, then the worktree state: commits ahead of the base, uncommitted changes, an existing PR for the branch), then continue from where the previous Worker left off.${CROSS_REPO_NOTE} First read the target repository's CLAUDE.md and fully follow its conventions. Follow only the kernel Worker Protocol for lifecycle: implement → create PR → verify CI. When done, run notify-complete.sh ${ISSUE_NUMBER} ci-passed <pr-number>."
 else
   PROMPT="Resolve issue ${ISSUE_REF}.${CROSS_REPO_NOTE} First read the target repository's CLAUDE.md and fully follow its conventions. Follow only the kernel Worker Protocol for lifecycle: implement → create PR → verify CI. When done, run notify-complete.sh ${ISSUE_NUMBER} ci-passed <pr-number>."
 fi
