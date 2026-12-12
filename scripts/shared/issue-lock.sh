@@ -8,6 +8,9 @@
 #   issue_lock_release <repo-path> <issue-number>  — Release lock
 #   issue_lock_check <repo-path> <issue-number>    — Check lock state (0=locked, 1=unlocked or stale)
 #   issue_lock_exists <repo-path> <issue-number>   — 0 if a lock exists, whatever its holder's liveness
+#   issue_lock_holder <repo-path> <issue-number>   — Echo the current holder (exit 1 if no lock)
+#   issue_lock_release_stale <repo-path> <issue-number> — Release regardless of liveness, guarded
+#                                                    against an in-flight reclaim (gc sweep)
 #   issue_lock_update_pid <repo-path> <issue-number> <new-pid> — Hand an existing lock to a new holder
 #   issue_lock_repo_hash <repo-path>               — Return short hash for repo path
 #
@@ -100,18 +103,22 @@ _issue_lock_legacy_alive() {
   _issue_lock_holder_alive "$holder"
 }
 
-# _issue_lock_reap <lock> <holder>
-# Replace a lock whose holder <holder> was judged dead with one held by $$.
+# _issue_lock_reap <lock> <holder> [<new-holder>]
+# Remove a lock whose holder <holder> was judged dead and, given
+# <new-holder>, re-create it held by <new-holder>. exit 0 on success.
 # Guarded per holder value: while the lock still names <holder> and we hold
 # "<lock>.reap.<holder>", nobody else can change it (ADR-0005 Amendment 2).
+# Used by issue_lock_acquire (with $$) and by orchctl gc (remove only).
 _issue_lock_reap() {
-  local lock="$1" holder="$2"
+  local lock="$1" holder="$2" new_holder="${3:-}"
   local guard="${lock}.reap.${holder}"
   mkdir "$guard" 2>/dev/null || return 1  # another reclaimer is active
   local rc=1
   if [[ "$(readlink "$lock" 2>/dev/null)" == "$holder" ]]; then
     rm -f "$lock"
-    if ln -sn "$$" "$lock" 2>/dev/null; then
+    if [[ -z "$new_holder" ]]; then
+      rc=0
+    elif ln -sn "$new_holder" "$lock" 2>/dev/null; then
       rc=0
     fi
   fi
@@ -140,7 +147,7 @@ issue_lock_acquire() {
       if _issue_lock_holder_alive "$holder"; then
         break
       fi
-      if _issue_lock_reap "$lock" "$holder"; then
+      if _issue_lock_reap "$lock" "$holder" "$$"; then
         return 0
       fi
       break
@@ -193,6 +200,37 @@ issue_lock_exists() {
   local base
   base=$(_issue_lock_base "$repo_path" "$issue_number")
   [[ -L "${base}.holder" || -d "${base}.lock" ]]
+}
+
+# issue_lock_holder <repo-path> <issue-number>
+# Echo the holder of the current (symlink) lock; exit 1 when there is none.
+issue_lock_holder() {
+  local repo_path="${1:?Usage: issue_lock_holder <repo-path> <issue-number>}"
+  local issue_number="${2:?Usage: issue_lock_holder <repo-path> <issue-number>}"
+
+  local base
+  base=$(_issue_lock_base "$repo_path" "$issue_number")
+  readlink "${base}.holder" 2>/dev/null
+}
+
+# issue_lock_release_stale <repo-path> <issue-number>
+# Release a lock on behalf of someone other than its owner (orchctl gc's
+# PR-state sweep), whatever the holder's liveness. Uses the guarded
+# compare-and-delete: if another process is reclaiming the lock right now
+# (its reap guard exists), leave it — exit 1. Legacy locks are released
+# directly (transitional).
+issue_lock_release_stale() {
+  local repo_path="${1:?Usage: issue_lock_release_stale <repo-path> <issue-number>}"
+  local issue_number="${2:?Usage: issue_lock_release_stale <repo-path> <issue-number>}"
+
+  local base
+  base=$(_issue_lock_base "$repo_path" "$issue_number")
+  rm -f "${base}.lock/pid"
+  rmdir "${base}.lock" 2>/dev/null || true
+
+  local holder
+  holder=$(readlink "${base}.holder" 2>/dev/null) || return 0
+  _issue_lock_reap "${base}.holder" "$holder"
 }
 
 issue_lock_check() {

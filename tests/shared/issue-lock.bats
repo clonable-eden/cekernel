@@ -296,6 +296,20 @@ lock_with_token() {
   assert_eq "acquire fails (short-ID holder alive)" "1" "$status"
 }
 
+# ── Holder read API ──
+
+@test "issue_lock_holder echoes the current holder" {
+  issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "holder is this process" "$$" "$(issue_lock_holder "$REPO_A" "$ISSUE")"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "$TOKEN"
+  assert_eq "holder is the handed-over token" "$TOKEN" "$(issue_lock_holder "$REPO_A" "$ISSUE")"
+}
+
+@test "issue_lock_holder fails when no lock exists" {
+  run issue_lock_holder "$REPO_A" "$ISSUE"
+  assert_eq "exit 1 without a lock" "1" "$status"
+}
+
 # ── Legacy directory locks (ADR-0005 Amendment 2, transitional) ──
 # A process still running the pre-symlink version holds <issue>.lock/pid.
 
