@@ -90,7 +90,7 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 |---|---|---|
 | `CEKERNEL_MAX_ORCH_CHILDREN` | 5 | Max concurrent workers (reviewer subagents are not counted); `spawn.sh` exits 2 at the limit |
 | `CEKERNEL_WORKER_TIMEOUT` | 3600 | Worker timeout in seconds (`watch.sh` returns `timeout`) |
-| `CEKERNEL_TERM_GRACE_PERIOD` | 120 | Grace period (seconds) after TERM before force-kill |
+| `CEKERNEL_TERM_GRACE_PERIOD` | 120 | Seconds to wait after a signal (TERM on timeout, SUSPEND on preemption) before checking whether the Worker stopped |
 | `CEKERNEL_MIN_RUNTIME` | 300 | Minimum Worker runtime (seconds) before suspension allowed |
 | `CEKERNEL_AUTO_MERGE` | false | `true`: Orchestrator merges after Reviewer approval; `false`: human merges |
 | `CEKERNEL_REVIEW_MAX_RETRIES` | 2 | Max reject → re-implement cycles before escalation |
@@ -131,13 +131,18 @@ spawn-worker.sh --priority <priority> <issue>    # spawn into freed slot, then w
 
 Do NOT `cleanup-worktree.sh` a successfully suspended Worker — its worktree is needed for resume. Its completion notification (`cancelled` / `"SUSPEND signal received"`) means: add the issue to your **Suspended Issues List** (working memory).
 
-**Victim did not suspend within the grace period** (still alive): a Worker only checks signals at phase boundaries, and an implement phase often outlasts the grace period. Do **not** send TERM or use `--force` — that would discard the victim's worktree and silently drop the issue (#704). Stop it while keeping its worktree:
+**Victim did not suspend within the grace period** (still alive): a Worker only checks signals at phase boundaries, and an implement phase often outlasts the grace period. Do **not** send TERM or use `--force` — that would discard the victim's worktree and silently drop the issue (#704). Instead:
 
-```bash
-CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh <victim-issue>   # stops the session, frees the slot, keeps worktree + branch
-```
+1. Re-check first: if the victim is no longer listed by `process-status.sh`, it reached a terminal state in the meantime (e.g. `cancelled` by the SUSPEND, or `ci-passed`). Handle its `watch.sh` result as usual instead of stopping it.
+2. Stop it while keeping its worktree:
 
-Then add the victim to the **Suspended Issues List** as well. It has no checkpoint; when resumed (`spawn-worker.sh --resume`), the Worker continues from the commits and files left in its worktree. If `cleanup-worktree.sh` exits 1 (the session survived the stop), do not spawn into the slot — escalate as in Error Handling.
+   ```bash
+   CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh <victim-issue>   # stops the session, frees the slot, keeps worktree + branch
+   ```
+
+   If it exits 1 saying the session is still running after the stop, do not spawn into the slot — escalate as in Error Handling (Session could not be stopped).
+3. **Stop watching the victim.** Cleanup removed its state and handle files, so a `watch.sh` on it never reaches a terminal result and would eventually report `timeout` — whose handling deletes the worktree. Drop it from your `watch.sh` calls and ignore any result for it until you resume it; watch it again after `spawn-worker.sh --resume`.
+4. Add the victim to the **Suspended Issues List**. It has no checkpoint: the resumed Worker detects the work left in its worktree (commits, uncommitted changes, an open PR) and continues from it (worker.md, interrupted resume).
 
 ### Auto-Resume
 
@@ -290,8 +295,9 @@ cleanup-worktree.sh <issue>
 source desktop-notify.sh && desktop_notify "cekernel" "Issue #<issue> blocked (permission dialog)" ""
 source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <issue>
 ```
-- **Cancelled by TERM** (`cancelled` / `"TERM signal received"`, e.g. after a timeout): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree; the lock was released by `notify-complete.sh`.
+- **Cancelled by TERM** (`cancelled` / `"TERM signal received"`): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree; the lock was released by `notify-complete.sh`.
 - **Session could not be stopped** (`watch.sh` returns `error` whose detail says the blocked session could not be stopped, or `cleanup-worktree.sh` exits 1 saying the session is still running): the Worker may still run, so its slot stays held. Do **not** retry cleanup or delete state files. Escalate to a human the same way as Reviewer escalation (desktop notification + issue comment naming the issue and worktree); keep the worktree and lock.
+- **Preserved worktree** (`spawn-worker.sh` exits 3): the issue already has a worktree holding work (commits, a checkpoint or uncommitted changes), typically left by a suspended or escalated Worker (#706). Do **not** retry — it will never succeed. Resume it with the command the error prints if it is on your Suspended Issues List; otherwise escalate to a human (desktop notification + issue comment naming the issue and worktree).
 - **Zombie / hang diagnosis**: `health-check.sh [issue]`; lifecycle logs live in `${CEKERNEL_IPC_DIR}/logs/` (`watch-logs.sh [issue]`) — a long-silent log suggests a hang
 - **CI failure**: the Worker retries up to `CEKERNEL_CI_MAX_RETRIES`, then reports `failed` — escalate to human
 - **Reviewer failure** (API outage, Agent tool error, `failed`, unrecognized line, or SECURITY WARNING in subagent result): treat as escalation (above)

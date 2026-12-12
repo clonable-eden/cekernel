@@ -887,9 +887,43 @@ cmd_gc() {
   fi
 
   # ── 2. Clean stale locks ──
+  # Current locks are <issue>.holder symlinks (ADR-0005 Amendment 2): a dead
+  # holder's lock is removed through the same guarded reclaim as acquire, so
+  # gc never deletes a lock another process just re-took. Reclaim guards and
+  # holder-update temps normally live for milliseconds; ones older than
+  # 600s belong to a process that died mid-operation. Legacy <issue>.lock/
+  # directories are removed when their holder is dead (transitional).
   if [[ -d "$locks_dir" ]]; then
     for repo_hash_dir in "$locks_dir"/*/; do
       [[ -d "$repo_hash_dir" ]] || continue
+
+      local leftover
+      while IFS= read -r leftover; do
+        [[ -n "$leftover" ]] || continue
+        if [[ "$dry_run" -eq 1 ]]; then
+          echo "[dry-run] would remove expired lock artifact: $leftover" >&2
+        else
+          rm -rf "$leftover"
+        fi
+        cleaned=$((cleaned + 1))
+      done < <(find "$repo_hash_dir" -mindepth 1 -maxdepth 1 \
+                 \( -name '*.holder.reap.*' -o -name '*.holder.tmp.*' \) \
+                 -mmin +10 2>/dev/null)
+
+      local holder_lock
+      for holder_lock in "$repo_hash_dir"*.holder; do
+        [[ -L "$holder_lock" ]] || continue
+        local lock_holder
+        lock_holder=$(readlink "$holder_lock" 2>/dev/null) || continue
+        _issue_lock_holder_alive "$lock_holder" && continue
+        if [[ "$dry_run" -eq 1 ]]; then
+          echo "[dry-run] would remove stale lock: $holder_lock" >&2
+          cleaned=$((cleaned + 1))
+        elif _issue_lock_reap "$holder_lock" "$lock_holder"; then
+          cleaned=$((cleaned + 1))
+        fi
+      done
+
       for lock_dir in "$repo_hash_dir"*.lock; do
         [[ -d "$lock_dir" ]] || continue
         local pid_file="${lock_dir}/pid"
@@ -926,7 +960,7 @@ cmd_gc() {
       else
         # Check if it would be empty after lock removal
         local remaining
-        remaining=$(find "$repo_hash_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+        remaining=$(find "$repo_hash_dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
         if [[ "$remaining" -eq 0 ]]; then
           echo "[dry-run] would remove empty repo-hash dir: $repo_hash_dir" >&2
         fi
@@ -1200,16 +1234,15 @@ cmd_gc() {
       # Release the issue lock under the same verified-terminal condition.
       # Escalation holds the lock with an alive/blocked holder, so the
       # holder-liveness sweep (section 2) never frees it.
-      local sweep_hash sweep_lock_dir
-      sweep_hash=$(issue_lock_repo_hash "$sweep_root")
-      sweep_lock_dir="${CEKERNEL_VAR_DIR}/locks/${sweep_hash}/${sweep_issue}.lock"
-      if [[ -d "$sweep_lock_dir" ]]; then
+      if issue_lock_exists "$sweep_root" "$sweep_issue"; then
         if [[ "$dry_run" -eq 1 ]]; then
-          echo "[dry-run] would release lock: $sweep_lock_dir" >&2
+          echo "[dry-run] would release lock: issue #${sweep_issue} (${sweep_root})" >&2
+          cleaned=$((cleaned + 1))
+        elif issue_lock_release_stale "$sweep_root" "$sweep_issue"; then
+          cleaned=$((cleaned + 1))
         else
-          issue_lock_release "$sweep_root" "$sweep_issue"
+          echo "gc: lock for issue #${sweep_issue} changed or is being reclaimed — left in place" >&2
         fi
-        cleaned=$((cleaned + 1))
       fi
     done
   fi

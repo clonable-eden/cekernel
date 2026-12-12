@@ -62,6 +62,15 @@ teardown() {
   rm -rf "$TMP"
 }
 
+# Issue 42's lock through the public API (ADR-0005 Amendment 2), keyed by
+# the repo root spawn.sh resolves (symlink-free path of the clone)
+lock_api() {
+  local fn="$1"; shift
+  bash -c "source '${CEKERNEL_DIR}/scripts/shared/issue-lock.sh'
+    ${fn} \"\$(git -C '${TMP}/repo' rev-parse --show-toplevel)\" 42 $*"
+}
+lock_holder() { lock_api issue_lock_holder || true; }
+
 # run_spawn [extra-flags...] — run spawn.sh for issue 42 against base main
 run_spawn() {
   run bash -c "cd '${TMP}/repo' && bash '${SPAWN_SCRIPT}' --agent worker $* 42 main"
@@ -167,11 +176,8 @@ run_spawn() {
 @test "spawn.sh updates the issue lock with the captured session token" {
   run_spawn
   assert_eq "spawn exits 0" "0" "$status"
-  local pid_file
-  pid_file=$(find "${CEKERNEL_VAR_DIR}/locks" -path "*/42.lock/pid" | head -1)
-  assert_file_exists "lock holder file exists" "$pid_file"
   # Empty agents queue → capture degrades to the mock's default short ID
-  assert_eq "lock holder is the session token" "deadbeef" "$(cat "$pid_file")"
+  assert_eq "lock holder is the session token" "deadbeef" "$(lock_holder)"
 }
 
 @test "spawn.sh handle file contains the captured session token" {
@@ -302,24 +308,17 @@ commit_settings() {
 # the issue lock (ADR-0012: terminal status). --resume must therefore
 # acquire the lock itself instead of assuming it was inherited.
 
-# lock_pid_file — path of issue 42's lock holder file (may not exist)
-lock_pid_file() {
-  local lock_dir
-  lock_dir=$(find "${CEKERNEL_VAR_DIR}/locks" -type d -name 42.lock 2>/dev/null | head -1)
-  echo "${lock_dir:-${CEKERNEL_VAR_DIR}/locks/none/42.lock}/pid"
-}
 
 @test "spawn.sh --resume succeeds and re-acquires the lock after it was released (SUSPEND → cancelled)" {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # notify-complete `cancelled` releases the lock (SUSPEND path)
-  rm -rf "$(dirname "$(lock_pid_file)")"
+  lock_api issue_lock_release
 
   mock_claude_enqueue_short_id "cafef00d"
   run_spawn --resume
   assert_eq "resume exits 0" "0" "$status"
-  assert_file_exists "lock re-acquired" "$(lock_pid_file)"
-  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock re-acquired by the resumed session token" "cafef00d" "$(lock_holder)"
 }
 
 @test "spawn.sh --resume reclaims the lock from the exited previous Worker (changes-requested)" {
@@ -331,17 +330,99 @@ lock_pid_file() {
   mock_claude_enqueue_short_id "cafef00d"
   run_spawn --resume
   assert_eq "resume exits 0" "0" "$status"
-  assert_eq "lock holder is the resumed session token" "cafef00d" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock holder is the resumed session token" "cafef00d" "$(lock_holder)"
 }
 
 @test "spawn.sh --resume exits 2 when a live process holds the lock" {
   run_spawn
   assert_eq "fresh spawn exits 0" "0" "$status"
   # Another live process owns the issue (numeric PID holder = this shell)
-  echo "$$" > "$(lock_pid_file)"
+  lock_api issue_lock_update_pid "$$"
 
   run_spawn --resume
   assert_eq "resume refused with exit 2" "2" "$status"
-  assert_eq "lock holder unchanged" "$$" "$(cat "$(lock_pid_file)")"
+  assert_eq "lock holder unchanged" "$$" "$(lock_holder)"
   assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
+}
+
+# ── Fresh spawn must not destroy a preserved worktree (#706) ──
+# A lock "retained" across ci-passed / escalation (or released by a
+# SUSPEND) names a Worker that has already exited, so another Orchestrator
+# can reclaim it as stale and fresh-spawn the issue. The stale-worktree
+# cleanup must then refuse to delete a worktree that holds work.
+
+WT42="issue/42-test-issue"
+
+@test "fresh spawn refuses to delete an existing worktree with commits ahead of base" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "work in progress"
+  local head
+  head=$(git -C "$wt" rev-parse HEAD)
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_eq "worktree and its commit kept" "$head" "$(git -C "$wt" rev-parse HEAD)"
+}
+
+@test "fresh spawn refuses to delete an existing worktree with a checkpoint" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  echo "# checkpoint" > "${wt}/.cekernel-checkpoint.md"
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_file_exists "checkpoint kept" "${wt}/.cekernel-checkpoint.md"
+}
+
+@test "fresh spawn still replaces a stale worktree that holds no work" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  # Pristine leftover (e.g. a failed spawn): no commits, no checkpoint
+  run_spawn
+  assert_eq "fresh spawn replaces it" "0" "$status"
+}
+
+@test "fresh spawn refuses to delete an existing worktree with uncommitted tracked changes" {
+  echo "a" > "${TMP}/upstream/f"
+  git -C "${TMP}/upstream" add f
+  git -C "${TMP}/upstream" -c user.email=t@t -c user.name=t commit -q -m "add f"
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  echo "edited" >> "${wt}/f"
+
+  run_spawn
+  assert_eq "fresh spawn refused with exit 3 (needs a human)" "3" "$status"
+  assert_eq "uncommitted change kept" "$(printf 'a\nedited')" "$(cat "${wt}/f")"
+}
+
+@test "fresh spawn replaces an orphaned directory even when the main working tree is dirty" {
+  # The main working tree (where the Orchestrator runs) has an uncommitted
+  # change to a tracked file. An orphaned leftover directory has no .git of
+  # its own, so git must not attribute the main tree's change to it.
+  echo "a" > "${TMP}/repo/tracked"
+  git -C "${TMP}/repo" add tracked
+  git -C "${TMP}/repo" -c user.email=t@t -c user.name=t commit -q -m "tracked"
+  echo "dirty" >> "${TMP}/repo/tracked"
+  mkdir -p "${TMP}/repo/.worktrees/${WT42}"
+  echo "leftover" > "${TMP}/repo/.worktrees/${WT42}/junk"
+
+  run_spawn
+  assert_eq "fresh spawn replaces the orphan" "0" "$status"
+  assert_file_exists "a real worktree now" "${TMP}/repo/.worktrees/${WT42}/.git"
+}
+
+@test "fresh spawn does not count commits already merged upstream as work" {
+  run_spawn
+  assert_eq "first spawn exits 0" "0" "$status"
+  local wt="${TMP}/repo/.worktrees/${WT42}"
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "merged work"
+  # Upstream merges the work; the local origin/main is not fetched yet
+  git -C "${TMP}/upstream" pull -q --ff-only "${TMP}/repo" "$WT42"
+
+  run_spawn
+  assert_eq "fresh spawn replaces the merged leftover" "0" "$status"
 }
