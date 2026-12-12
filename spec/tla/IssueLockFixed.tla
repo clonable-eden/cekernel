@@ -24,7 +24,12 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Procs,          \* concurrent acquirers (spawn.sh processes)
     Dead,           \* holder token that is verifiably dead
-    StaleAtStart    \* TRUE: a stale lock exists initially
+    StaleAtStart,   \* TRUE: a stale lock exists initially
+    Mutation        \* "none", or one fix element disabled (ADR-0022 witness):
+                    \*   "noGuard"   -- skip mkdir "$lock.reap.H"
+                    \*   "noRecheck" -- skip the re-read before rm
+
+ASSUME Mutation \in {"none", "noGuard", "noRecheck"}
 
 \* Records (not strings/tuples) so that TLC can compare every pair of
 \* values: Procs and Dead are model values, comparable with anything.
@@ -89,7 +94,9 @@ Verdict(p) ==
 \* mkdir "$lock.reap.$holder"   -- fails if another reclaimer of H is active
 Guard(p) ==
     /\ pc[p] = "guard"
-    /\ IF seen[p] \notin guards
+    /\ IF Mutation = "noGuard"
+         THEN UNCHANGED guards /\ Goto(p, "recheck")
+       ELSE IF seen[p] \notin guards
          THEN guards' = guards \cup {seen[p]} /\ Goto(p, "recheck")
          ELSE UNCHANGED guards /\ Goto(p, "fail")
     /\ UNCHANGED <<link, seen>>
@@ -97,7 +104,8 @@ Guard(p) ==
 \* [[ "$(readlink "$lock")" == "$holder" ]]
 Recheck(p) ==
     /\ pc[p] = "recheck"
-    /\ Goto(p, IF link = seen[p] THEN "rm" ELSE "unguardFail")
+    /\ Goto(p, IF Mutation = "noRecheck" \/ link = seen[p]
+                THEN "rm" ELSE "unguardFail")
     /\ UNCHANGED <<link, guards, seen>>
 
 \* rm -f "$lock"
