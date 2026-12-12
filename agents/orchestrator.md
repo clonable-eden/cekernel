@@ -64,7 +64,7 @@ Ending your final turn terminates the orchestration: the session transitions to 
 
 - **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
 - Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue>` as a normal foreground Bash call with `timeout: 600000`, handling one notification at a time in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
-- `run_in_background: true` for `watch.sh` is safe **only** while further foreground work remains in the same turn (e.g. spawning the next Worker). Before you would otherwise end your turn, switch to foreground watch until all issues are terminal.
+- **Never use `run_in_background`.** Your session runs with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), which removes the parameter from the Bash tool, and a background-task completion is not guaranteed to wake you. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
 
 ## Workflow
@@ -73,7 +73,7 @@ Canonical per-issue cycle — parallel issues each get their own spawn + watch:
 
 ```bash
 spawn-worker.sh 4    # optional: --priority <level>, --repo <owner/repo>
-watch.sh 4           # run_in_background: true ONLY while more foreground work remains
+watch.sh 4           # foreground; several Workers: watch.sh 4 5
 # handle the completion notification by status:
 #   ci-passed → Reviewer Phase (below)
 #   merged    → legacy Worker flow: cleanup-worktree.sh 4 directly, no Reviewer
