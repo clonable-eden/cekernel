@@ -5,7 +5,8 @@
 Proposed
 
 Supersedes ADR-0008 Decision 3 (Preemption via SUSPEND) and amends
-ADR-0008 Decision 4 (Auto-resume: backfill order and termination).
+ADR-0008 Decision 4 (Auto-resume: changes the backfill order and adds a
+termination condition).
 Resolves #674; closes #732 as not planned; makes #733 moot.
 
 ## Context
@@ -207,7 +208,8 @@ finish while issues remain on its Suspended Issues List.
 
 7. **ADR-0008 is annotated.** ADR-0008 Decision 3 is marked *Superseded
    by ADR-0023*, and Decision 4 is marked *Amended by ADR-0023* (the
-   backfill order of rules 1–3 and the termination condition).
+   backfill order of rules 1–3 is changed and a termination condition is
+   added).
 
 ### UNIX Philosophy Alignment
 
