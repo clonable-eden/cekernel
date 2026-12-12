@@ -9,6 +9,9 @@ workflows:
         - 'dorny/paths-filter@v4.0.3'
     '.github/workflows/plugin-release-tag.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/tla.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'dorny/paths-filter@v4.0.3'
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
 dependencies:

@@ -28,6 +28,7 @@ jobs:
               - 'envs/**'
               - 'docs/**'
               - 'config/**'
+              - 'spec/tla/check.sh'
               - '.github/workflows/cekernel-tests.yml'
 
   test:

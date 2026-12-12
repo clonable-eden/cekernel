@@ -1,0 +1,69 @@
+name: TLC model checking
+
+# Run TLC on every spec/tla config and compare each result with
+# spec/tla/manifest.txt (ADR-0022).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+  TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      tla: ${{ steps.filter.outputs.tla }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dorny/paths-filter@v4.0.3
+        id: filter
+        with:
+          filters: |
+            tla:
+              - 'spec/tla/**'
+              - '.github/workflows/tla.yml'
+
+  tlc:
+    needs: changes
+    if: needs.changes.outputs.tla == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Use the preinstalled JDK 21
+        run: |
+          if [ -z "${JAVA_HOME_21_X64:-}" ] || [ ! -x "${JAVA_HOME_21_X64}/bin/java" ]; then
+            echo "JDK 21 is not preinstalled on this runner image (JAVA_HOME_21_X64)" >&2
+            exit 1
+          fi
+          echo "${JAVA_HOME_21_X64}/bin" >> "$GITHUB_PATH"
+      - name: Download tla2tools.jar (pinned)
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/tla2tools.jar" "$TLA2TOOLS_URL"
+          echo "${TLA2TOOLS_SHA256}  ${RUNNER_TEMP}/tla2tools.jar" | sha256sum -c -
+      - name: Run TLC on every config
+        run: |
+          java -version
+          spec/tla/check.sh --jar "${RUNNER_TEMP}/tla2tools.jar"
+
+  # Ruleset required status check (reports success even when tlc is skipped)
+  status:
+    name: TLC model checking
+    needs: [changes, tlc]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check status
+        run: |
+          if [ "${{ needs.tlc.result }}" == "failure" ] || [ "${{ needs.tlc.result }}" == "cancelled" ]; then
+            echo "TLC job ${{ needs.tlc.result }}"
+            exit 1
+          fi
+          echo "TLC model checking passed (tlc skipped or succeeded)"
