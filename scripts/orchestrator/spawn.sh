@@ -126,6 +126,38 @@ BRANCH="issue/${ISSUE_NUMBER}-${SLUG}"
 WORKTREE_DIR="${REPO_ROOT}/.worktrees"
 WORKTREE="${WORKTREE_DIR}/${BRANCH}"
 
+# ── Preserved-worktree guard (#706) ──
+# A lock held across ci-passed / escalation (or released by a SUSPEND)
+# names a Worker that has already exited, so another Orchestrator can
+# reclaim it as stale and reach this fresh spawn. The stale-worktree
+# cleanup below exists for leftovers of a failed spawn, which hold no
+# work. Refuse to delete a worktree that does: commits ahead of the base,
+# a checkpoint, or uncommitted changes to tracked files.
+worktree_holds_work() {
+  local worktree="$1" branch="$2" base="$3"
+  if [[ -d "$worktree" ]]; then
+    checkpoint_file_exists "$worktree" && return 0
+    if [[ -n "$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+      return 0
+    fi
+  fi
+  if git rev-parse --verify --quiet "$branch" >/dev/null; then
+    local base_ref="origin/${base}"
+    git rev-parse --verify --quiet "$base_ref" >/dev/null || base_ref="$base"
+    if git rev-parse --verify --quiet "$base_ref" >/dev/null; then
+      [[ "$(git rev-list --count "${base_ref}..${branch}")" -gt 0 ]] && return 0
+    fi
+  fi
+  return 1
+}
+
+if [[ "$RESUME" -eq 0 ]] && worktree_holds_work "$WORKTREE" "$BRANCH" "$BASE_BRANCH"; then
+  echo "Error: issue ${ISSUE_REF} has a preserved worktree with work in it: ${WORKTREE}" >&2
+  echo "Resume it (spawn-worker.sh --resume ${ISSUE_NUMBER}) or clean it up explicitly (cleanup-worktree.sh ${ISSUE_NUMBER})." >&2
+  issue_lock_release "$REPO_ROOT" "$ISSUE_NUMBER"
+  exit 2
+fi
+
 # ── Rollback: clean up resources on failure ──
 rollback() {
   echo "Error: spawn.sh failed. Rolling back..." >&2
