@@ -555,3 +555,41 @@ teardown() {
   stderr_text=$(cat "$err")
   assert_match "banner says All workers finished" "All workers finished" "$stderr_text"
 }
+
+# ── blocked: stop before recording, never record while alive (#703) ──
+# A blocked session can be approved via `claude attach`, so it is not dead.
+# watch.sh must stop it before writing TERMINATED:blocked (kill-then-record)
+# and must not write TERMINATED when the stop cannot be confirmed — the
+# slot accounting (ADR-0020) assumes non-TERMINATED ⇔ live Worker.
+
+@test "watch stops a blocked session before recording TERMINATED:blocked" {
+  worker_state_write 710 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-710.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
+
+  run bash "$WATCH_SCRIPT" 710
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_match "result is blocked" '"result":"blocked"' "$output"
+  assert_file_exists "claude stop was called" "${MOCK_CLAUDE_STATE_DIR}/stop.log"
+  assert_match "the blocked session was stopped" "${TOKEN:0:8}" \
+    "$(cat "${MOCK_CLAUDE_STATE_DIR}/stop.log")"
+  assert_match "TERMINATED:blocked recorded after the stop" "^TERMINATED:.*blocked:" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-710.state")"
+}
+
+@test "watch escalates without recording TERMINATED when a blocked session survives the stop" {
+  worker_state_write 711 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-711.worker"
+  # Stays blocked after `claude stop` (the last response repeats)
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+
+  run bash "$WATCH_SCRIPT" 711
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_match "result is error (escalation)" '"result":"error"' "$output"
+  assert_match "state is not TERMINATED (slot still held)" "^RUNNING:" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-711.state")"
+}
