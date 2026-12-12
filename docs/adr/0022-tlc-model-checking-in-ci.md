@@ -202,6 +202,7 @@ drift that review missed.
   that.
 - Until the witness gaps in the Context table are filled, some holds results
   are not guarded. The manifest lists those properties as unguarded.
+  (Closed by #724: no property is unguarded.)
 - TLC still checks the model, not the scripts. Drift is caught only in
   review (point 5).
 
