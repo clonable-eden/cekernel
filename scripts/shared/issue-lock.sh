@@ -100,18 +100,22 @@ _issue_lock_legacy_alive() {
   _issue_lock_holder_alive "$holder"
 }
 
-# _issue_lock_reap <lock> <holder>
-# Replace a lock whose holder <holder> was judged dead with one held by $$.
+# _issue_lock_reap <lock> <holder> [<new-holder>]
+# Remove a lock whose holder <holder> was judged dead and, given
+# <new-holder>, re-create it held by <new-holder>. exit 0 on success.
 # Guarded per holder value: while the lock still names <holder> and we hold
 # "<lock>.reap.<holder>", nobody else can change it (ADR-0005 Amendment 2).
+# Used by issue_lock_acquire (with $$) and by orchctl gc (remove only).
 _issue_lock_reap() {
-  local lock="$1" holder="$2"
+  local lock="$1" holder="$2" new_holder="${3:-}"
   local guard="${lock}.reap.${holder}"
   mkdir "$guard" 2>/dev/null || return 1  # another reclaimer is active
   local rc=1
   if [[ "$(readlink "$lock" 2>/dev/null)" == "$holder" ]]; then
     rm -f "$lock"
-    if ln -sn "$$" "$lock" 2>/dev/null; then
+    if [[ -z "$new_holder" ]]; then
+      rc=0
+    elif ln -sn "$new_holder" "$lock" 2>/dev/null; then
       rc=0
     fi
   fi
@@ -140,7 +144,7 @@ issue_lock_acquire() {
       if _issue_lock_holder_alive "$holder"; then
         break
       fi
-      if _issue_lock_reap "$lock" "$holder"; then
+      if _issue_lock_reap "$lock" "$holder" "$$"; then
         return 0
       fi
       break
