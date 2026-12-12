@@ -130,3 +130,89 @@ setup() {
   run bash -c "unset ANTHROPIC_API_KEY; export CEKERNEL_CLAUDE_SETTINGS='/tmp/no-such-settings-$$.json'; source '${BARE_SCRIPT}'; bare_mode_preflight 2>/dev/null"
   assert_eq "preflight exits 1" "1" "$status"
 }
+
+# ── bare_mode_add_env: session env via one merged --settings (#702, #729) ──
+# A --bg session inherits the daemon's env, so session env travels in the
+# settings `env` key; a second --settings replaces the first, so exactly one
+# merged settings file must remain in CEKERNEL_BARE_FLAGS.
+
+# run_add_env <settings-src|""> <out> <KEY=VALUE>... — prints one flag per line
+run_add_env() {
+  local src="$1"; shift
+  local setup="unset ANTHROPIC_API_KEY CEKERNEL_FALLBACK_MODEL CEKERNEL_CLAUDE_SETTINGS"
+  [[ -n "$src" ]] && setup="unset ANTHROPIC_API_KEY CEKERNEL_FALLBACK_MODEL; export CEKERNEL_CLAUDE_SETTINGS='${src}'"
+  local args="" a
+  for a in "$@"; do args+=" '${a}'"; done
+  run bash -c "${setup}; umask 022; source '${BARE_SCRIPT}'; bare_mode_prepare /ctx 2>/dev/null; bare_mode_add_env${args} || exit \$?; printf '%s\n' \"\${CEKERNEL_BARE_FLAGS[@]}\""
+}
+
+settings_values() { printf '%s\n' "$output" | awk 'prev == "--settings" {print} {prev = $0}'; }
+
+@test "bare_mode_add_env appends one --settings carrying the env without user settings" {
+  local out="${BATS_TEST_TMPDIR}/merged.json"
+  run_add_env "" "$out" FOO=1 BAR=two
+  assert_eq "exit status" "0" "$status"
+  assert_eq "single --settings is the merged file" "$out" "$(settings_values)"
+  assert_eq "FOO" "1" "$(jq -r '.env.FOO' "$out")"
+  assert_eq "BAR" "two" "$(jq -r '.env.BAR' "$out")"
+  assert_eq "context flags kept" "--plugin-dir" "$(printf '%s\n' "$output" | head -1)"
+  assert_eq "--add-dir kept" "1" "$(printf '%s\n' "$output" | grep -cx -- '--add-dir')"
+}
+
+@test "bare_mode_add_env replaces the user --settings with a merged copy" {
+  local src="${BATS_TEST_TMPDIR}/user.json" out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '%s\n' '{"apiKeyHelper":"/bin/echo k","env":{"KEEP":"y","FOO":"old"}}' > "$src"
+  run_add_env "$src" "$out" FOO=new
+  assert_eq "exit status" "0" "$status"
+  assert_eq "single --settings is the merged file" "$out" "$(settings_values)"
+  assert_eq "--bare kept" "--bare" "$(printf '%s\n' "$output" | head -1)"
+  assert_eq "apiKeyHelper kept" "/bin/echo k" "$(jq -r '.apiKeyHelper' "$out")"
+  assert_eq "user env kept" "y" "$(jq -r '.env.KEEP' "$out")"
+  assert_eq "added env wins" "new" "$(jq -r '.env.FOO' "$out")"
+  assert_eq "user file untouched" '{"apiKeyHelper":"/bin/echo k","env":{"KEEP":"y","FOO":"old"}}' "$(cat "$src")"
+}
+
+@test "bare_mode_add_env writes the merged file owner-only" {
+  local out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '{}' > "$out"; chmod 644 "$out"
+  run_add_env "" "$out" FOO=1
+  assert_eq "exit status" "0" "$status"
+  assert_eq "mode" "600" "$(stat -c '%a' "$out" 2>/dev/null || stat -f '%Lp' "$out")"
+}
+
+@test "bare_mode_add_env fails when CEKERNEL_CLAUDE_SETTINGS is missing or not a JSON object" {
+  local out="${BATS_TEST_TMPDIR}/merged.json"
+  run_add_env "${BATS_TEST_TMPDIR}/nope.json" "$out" FOO=1
+  assert_eq "missing file fails" "1" "$status"
+  printf '%s\n' '[1]' > "${BATS_TEST_TMPDIR}/arr.json"
+  run_add_env "${BATS_TEST_TMPDIR}/arr.json" "$out" FOO=1
+  assert_eq "non-object fails" "1" "$status"
+}
+
+@test "bare_mode_add_env rejects an argument that is not KEY=VALUE" {
+  run_add_env "" "${BATS_TEST_TMPDIR}/merged.json" NOEQUALS
+  assert_eq "exit status" "1" "$status"
+}
+
+@test "bare_mode_add_env keeps flags that follow the replaced --settings" {
+  local src="${BATS_TEST_TMPDIR}/user.json" out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '%s\n' '{}' > "$src"
+  run bash -c "unset ANTHROPIC_API_KEY; export CEKERNEL_CLAUDE_SETTINGS='${src}' CEKERNEL_FALLBACK_MODEL=haiku; source '${BARE_SCRIPT}'; bare_mode_prepare /ctx; bare_mode_add_env '${out}' FOO=1; printf '%s\n' \"\${CEKERNEL_BARE_FLAGS[@]}\""
+  assert_eq "exit status" "0" "$status"
+  assert_eq "single --settings is the merged file" "$out" "$(settings_values)"
+  assert_eq "--fallback-model value kept" "haiku" \
+    "$(printf '%s\n' "$output" | awk 'prev == "--fallback-model" {print} {prev = $0}')"
+}
+
+@test "bare_mode_add_env rejects an empty key" {
+  run_add_env "" "${BATS_TEST_TMPDIR}/merged.json" =VALUE
+  assert_eq "exit status" "1" "$status"
+}
+
+@test "bare_mode_add_env leaves no output file when the merge fails" {
+  local src="${BATS_TEST_TMPDIR}/user.json" out="${BATS_TEST_TMPDIR}/merged.json"
+  printf '%s\n' '{"env":"not-an-object"}' > "$src"
+  run_add_env "$src" "$out" FOO=1
+  assert_eq "exit status" "1" "$status"
+  assert_not_exists "no partial output file" "$out"
+}

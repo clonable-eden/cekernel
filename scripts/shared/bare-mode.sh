@@ -39,6 +39,13 @@
 #   bare_mode_prepare [context-dir]
 #     Populates the global CEKERNEL_BARE_FLAGS array (never empty).
 #     Includes --bare only when a bare-compatible auth path exists.
+#   bare_mode_add_env <out-file> <KEY=VALUE>...
+#     Call after bare_mode_prepare. Delivers session env through settings:
+#     merges CEKERNEL_CLAUDE_SETTINGS (if set) with the given env into
+#     <out-file> (owner-only) and leaves exactly one --settings, pointing
+#     at <out-file>, in CEKERNEL_BARE_FLAGS. Returns 1 (stderr message)
+#     when CEKERNEL_CLAUDE_SETTINGS is not a readable JSON object file or
+#     an argument is not KEY=VALUE.
 #   bare_mode_flags [context-dir]
 #     Echoes the flags as a single shell-quoted string, safe to embed in
 #     generated runner scripts (wrapper.sh heredocs).
@@ -98,6 +105,54 @@ bare_mode_prepare() {
   if [[ -n "${CEKERNEL_FALLBACK_MODEL:-}" ]]; then
     CEKERNEL_BARE_FLAGS+=(--fallback-model "$CEKERNEL_FALLBACK_MODEL")
   fi
+}
+
+# bare_mode_add_env <out-file> <KEY=VALUE>...
+# A --bg session inherits the claude daemon's env, not the spawner's, so an
+# export never reaches it once the daemon runs; the settings `env` key does
+# (verified v2.1.346, #702). A second --settings replaces the first entirely
+# (verified with claude -p, v2.1.346), so the user's settings and the env
+# are merged into ONE file that replaces any --settings already present.
+bare_mode_add_env() {
+  local out="${1:?Usage: bare_mode_add_env <out-file> <KEY=VALUE>...}"
+  shift
+
+  local src="${CEKERNEL_CLAUDE_SETTINGS:-}"
+  if [[ -n "$src" ]]; then
+    if ! jq -e 'type == "object"' "$src" >/dev/null 2>&1; then
+      echo "Error: CEKERNEL_CLAUDE_SETTINGS must be a path to a readable JSON object file: ${src}" >&2
+      return 1
+    fi
+  else
+    src=/dev/null
+  fi
+
+  local add='{}' pair
+  for pair in "$@"; do
+    if [[ "$pair" != *=* || "${pair%%=*}" == "" ]]; then
+      echo "Error: bare_mode_add_env: expected KEY=VALUE, got: ${pair}" >&2
+      return 1
+    fi
+    add=$(jq -c --arg k "${pair%%=*}" --arg v "${pair#*=}" '. + {($k): $v}' <<<"$add")
+  done
+
+  # Owner-only: the merged copy may carry secrets from the user's settings.
+  # Remove first so an earlier, wider-mode file is not reused.
+  rm -f "$out"
+  ( umask 077
+    jq -n --slurpfile src "$src" --argjson add "$add" \
+      '($src[0] // {}) | .env = ((.env // {}) + $add)' > "$out" ) || {
+    rm -f "$out"
+    return 1
+  }
+
+  local flags=() skip=0 flag
+  for flag in "${CEKERNEL_BARE_FLAGS[@]}"; do
+    if [[ "$skip" -eq 1 ]]; then skip=0; continue; fi
+    if [[ "$flag" == "--settings" ]]; then skip=1; continue; fi
+    flags+=("$flag")
+  done
+  CEKERNEL_BARE_FLAGS=("${flags[@]}" --settings "$out")
 }
 
 # bare_mode_flags [context-dir]

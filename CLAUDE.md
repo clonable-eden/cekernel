@@ -259,7 +259,7 @@ changes even when behavior is preserved.
 The test suite uses [bats-core](https://bats-core.readthedocs.io/) exclusively.
 CI runs `bats --recursive tests/`.
 
-Local setup: `brew install bats-core` (macOS). CI pins bats-core `v1.13.0`
+Local setup: `brew install bats-core` (macOS). CI pins bats-core `v1.14.0`
 via git checkout in `cekernel-tests.yml`.
 
 Tests are written as `.bats` files. Naming: one `.bats` file per

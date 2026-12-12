@@ -44,39 +44,11 @@ REPO_ROOT="$(resolve_repo_root)"
 bare_mode_prepare "$REPO_ROOT"
 
 # ── Session settings: disable background tasks (#558, #702) ──
-# A --bg session inherits the DAEMON's env, not this process's: an export
-# here never reaches the session when the daemon is already running
-# (verified v2.1.346, #702). The env therefore travels in the session's
-# settings (`env` key), which the session applies itself. A second
-# --settings replaces the first entirely (verified with claude -p, v2.1.346), so the
-# user's CEKERNEL_CLAUDE_SETTINGS (e.g. apiKeyHelper for scheduled runs)
-# is merged into ONE file that replaces bare_mode_prepare's --settings.
-SETTINGS_SRC="${CEKERNEL_CLAUDE_SETTINGS:-}"
-SETTINGS_FILE="${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
-if [[ -n "$SETTINGS_SRC" ]]; then
-  if ! jq -e 'type == "object"' "$SETTINGS_SRC" >/dev/null 2>&1; then
-    echo "Error: CEKERNEL_CLAUDE_SETTINGS must be a path to a readable JSON object file: ${SETTINGS_SRC}" >&2
-    exit 1
-  fi
-else
-  SETTINGS_SRC=/dev/null
-fi
-# Owner-only: the merged copy may carry secrets from the user's env.
-# Remove first so an earlier, wider-mode file is not reused.
-rm -f "$SETTINGS_FILE"
-( umask 077
-  jq -n --slurpfile src "$SETTINGS_SRC" \
-    '($src[0] // {}) | .env = ((.env // {}) + {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"})' \
-    > "$SETTINGS_FILE" )
-
-SPAWN_FLAGS=()
-_skip_next=0
-for _flag in "${CEKERNEL_BARE_FLAGS[@]}"; do
-  if [[ "$_skip_next" -eq 1 ]]; then _skip_next=0; continue; fi
-  if [[ "$_flag" == "--settings" ]]; then _skip_next=1; continue; fi
-  SPAWN_FLAGS+=("$_flag")
-done
-SPAWN_FLAGS+=(--settings "$SETTINGS_FILE")
+# Session env must travel in settings, not the spawn env (the session
+# inherits the claude daemon's env); bare_mode_add_env merges it with
+# CEKERNEL_CLAUDE_SETTINGS into one owner-only --settings file (#729).
+bare_mode_add_env "${CEKERNEL_IPC_DIR}/orchestrator.settings.json" \
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 || exit 1
 
 # ── Resolve agent name ──
 AGENT_NAME="${CEKERNEL_AGENT_ORCHESTRATOR:-orchestrator}"
@@ -124,7 +96,7 @@ CEKERNEL_SHARED_SCRIPTS="$(cd "${SCRIPT_DIR}/../shared" && pwd)"
 # stderr discarded — analysis uses transcripts.
 SHORT_ID=$(
   export PATH="${CEKERNEL_ORCHESTRATOR_SCRIPTS}:${CEKERNEL_PROCESS_SCRIPTS}:${CEKERNEL_SHARED_SCRIPTS}:${PATH}" && \
-  claude_bg_spawn "$REPO_ROOT" "${SPAWN_FLAGS[@]}" --agent "$AGENT_NAME" "$PROMPT" 2>/dev/null
+  claude_bg_spawn "$REPO_ROOT" "${CEKERNEL_BARE_FLAGS[@]}" --agent "$AGENT_NAME" "$PROMPT" 2>/dev/null
 ) || {
   echo "Error: claude --bg spawn failed for Orchestrator" >&2
   exit 1
