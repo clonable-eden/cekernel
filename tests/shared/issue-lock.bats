@@ -35,20 +35,28 @@ setup() {
   source "$LOCK_SCRIPT"
 }
 
-lock_dir_for() {
+# legacy_lock_dir_for <repo> <issue> — pre-Amendment 2 directory lock path.
+# Only migration tests plant this format; all others go through the API.
+legacy_lock_dir_for() {
   local repo="$1" issue="$2"
   echo "${CEKERNEL_VAR_DIR}/locks/$(issue_lock_repo_hash "$repo")/${issue}.lock"
 }
 
+# lock_held_by <holder> — take the lock for REPO_A/ISSUE via the public
+# API and hand it to <holder> (as spawn.sh does with the worker token).
+lock_held_by() {
+  issue_lock_acquire "$REPO_A" "$ISSUE"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "$1"
+}
+
 # ── Lock lifecycle ──
 
-@test "issue_lock_acquire creates lock directory with PID file" {
+@test "issue_lock_acquire takes the lock for the current process" {
   issue_lock_acquire "$REPO_A" "$ISSUE"
-  local lock_dir
-  lock_dir=$(lock_dir_for "$REPO_A" "$ISSUE")
-  assert_dir_exists "Lock directory created" "$lock_dir"
-  assert_file_exists "PID file exists" "${lock_dir}/pid"
-  assert_eq "PID matches current process" "$$" "$(cat "${lock_dir}/pid")"
+  run issue_lock_check "$REPO_A" "$ISSUE"
+  assert_eq "check reports locked (holder is this live process)" "0" "$status"
+  run issue_lock_exists "$REPO_A" "$ISSUE"
+  assert_eq "lock exists" "0" "$status"
 }
 
 @test "duplicate acquire fails" {
@@ -60,8 +68,8 @@ lock_dir_for() {
 @test "issue_lock_release removes lock" {
   issue_lock_acquire "$REPO_A" "$ISSUE"
   issue_lock_release "$REPO_A" "$ISSUE"
-  assert_not_exists "Lock directory removed after release" \
-    "$(lock_dir_for "$REPO_A" "$ISSUE")"
+  run issue_lock_exists "$REPO_A" "$ISSUE"
+  assert_eq "lock gone after release" "1" "$status"
 }
 
 @test "re-acquire after release succeeds" {
@@ -72,10 +80,7 @@ lock_dir_for() {
 }
 
 @test "stale lock (dead PID) is recovered on acquire" {
-  local lock_dir
-  lock_dir=$(lock_dir_for "$REPO_A" "$ISSUE")
-  mkdir -p "$lock_dir"
-  echo "99999" > "${lock_dir}/pid"
+  lock_held_by 99999
   run issue_lock_acquire "$REPO_A" "$ISSUE"
   assert_eq "Stale lock recovered and acquired" "0" "$status"
 }
@@ -114,13 +119,13 @@ lock_dir_for() {
 
 # ── PID update ──
 
-@test "issue_lock_update_pid updates PID in existing lock" {
+@test "issue_lock_update_pid hands the lock to the new holder" {
   issue_lock_acquire "$REPO_A" "$ISSUE"
-  local lock_dir
-  lock_dir=$(lock_dir_for "$REPO_A" "$ISSUE")
-  assert_eq "Initial PID is current process" "$$" "$(cat "${lock_dir}/pid")"
-  issue_lock_update_pid "$REPO_A" "$ISSUE" "12345"
-  assert_eq "PID updated to 12345" "12345" "$(cat "${lock_dir}/pid")"
+  run issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "held by this live process: acquire fails" "1" "$status"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "99999"
+  run issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "held by dead 99999: acquire reclaims" "0" "$status"
 }
 
 @test "issue_lock_update_pid fails when no lock exists" {
@@ -181,11 +186,7 @@ TOKEN="aaaa1111-2222-4333-8444-555566667777"
 
 # Create a lock held by an opaque session token
 lock_with_token() {
-  local token="${1:-$TOKEN}"
-  local lock_dir
-  lock_dir=$(lock_dir_for "$REPO_A" "$ISSUE")
-  mkdir -p "$lock_dir"
-  echo "$token" > "${lock_dir}/pid"
+  lock_held_by "${1:-$TOKEN}"
 }
 
 @test "acquire fails while the token holder session is busy" {
@@ -271,13 +272,13 @@ lock_with_token() {
   assert_eq "check reports unlocked (stale)" "1" "$status"
 }
 
-@test "acquire steals the lock when the holder file is empty (corrupt write)" {
+@test "acquire ignores a legacy lock whose holder file is empty (corrupt write)" {
   # An empty holder falls into the non-numeric token path where
   # startswith("") matches EVERY session — an unrelated busy session
   # must not keep a corrupt lock alive (PR #572 follow-up, #573).
   mock_claude
   local lock_dir
-  lock_dir=$(lock_dir_for "$REPO_A" "$ISSUE")
+  lock_dir=$(legacy_lock_dir_for "$REPO_A" "$ISSUE")
   mkdir -p "$lock_dir"
   : > "${lock_dir}/pid"   # empty pid file
   mock_claude_enqueue_agents \
@@ -293,4 +294,104 @@ lock_with_token() {
     "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 busy)]"
   run issue_lock_acquire "$REPO_A" "$ISSUE"
   assert_eq "acquire fails (short-ID holder alive)" "1" "$status"
+}
+
+# ── Holder read API ──
+
+@test "issue_lock_holder echoes the current holder" {
+  issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "holder is this process" "$$" "$(issue_lock_holder "$REPO_A" "$ISSUE")"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "$TOKEN"
+  assert_eq "holder is the handed-over token" "$TOKEN" "$(issue_lock_holder "$REPO_A" "$ISSUE")"
+}
+
+@test "issue_lock_holder fails when no lock exists" {
+  run issue_lock_holder "$REPO_A" "$ISSUE"
+  assert_eq "exit 1 without a lock" "1" "$status"
+}
+
+# ── Legacy directory locks (ADR-0005 Amendment 2, transitional) ──
+# A process still running the pre-symlink version holds <issue>.lock/pid.
+
+plant_legacy_lock() {
+  local lock_dir
+  lock_dir=$(legacy_lock_dir_for "$REPO_A" "$ISSUE")
+  mkdir -p "$lock_dir"
+  echo "$1" > "${lock_dir}/pid"
+}
+
+@test "acquire refuses while a legacy lock has a live holder" {
+  plant_legacy_lock "$$"
+  run issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "acquire fails" "1" "$status"
+  run issue_lock_check "$REPO_A" "$ISSUE"
+  assert_eq "check reports locked" "0" "$status"
+}
+
+@test "acquire ignores a legacy lock with a dead holder" {
+  plant_legacy_lock 99999
+  run issue_lock_acquire "$REPO_A" "$ISSUE"
+  assert_eq "acquire succeeds" "0" "$status"
+}
+
+@test "release removes a legacy lock" {
+  plant_legacy_lock "$$"
+  run issue_lock_exists "$REPO_A" "$ISSUE"
+  assert_eq "legacy lock exists" "0" "$status"
+  issue_lock_release "$REPO_A" "$ISSUE"
+  run issue_lock_exists "$REPO_A" "$ISSUE"
+  assert_eq "legacy lock gone" "1" "$status"
+}
+
+@test "issue_lock_exists reports a stale lock as existing" {
+  lock_held_by 99999
+  run issue_lock_check "$REPO_A" "$ISSUE"
+  assert_eq "check reports stale" "1" "$status"
+  run issue_lock_exists "$REPO_A" "$ISSUE"
+  assert_eq "exists regardless of holder liveness" "0" "$status"
+}
+
+# ── Concurrent stale reclaim (#701, ADR-0005 Amendment 2) ──
+# Two acquirers race on a lock whose holder is a dead session token.
+# The `claude agents --json` shim delays the liveness verdict: the first
+# caller gets it after 0.5s, the second after 1.5s. Both read the stale
+# holder at t≈0, so the slower one decides on a stale observation after
+# the faster one has already reclaimed the lock (path 1 in #701).
+
+# race_acquirer <out-file> — run issue_lock_acquire in a separate process
+# (distinct $$). A winner records OK and stays alive for 3s, as spawn.sh
+# does until issue_lock_update_pid, so its PID holder is verifiably live.
+race_acquirer() {
+  local out="$1"
+  bash -c "source '${LOCK_SCRIPT}'
+    if issue_lock_acquire '${REPO_A}' '${ISSUE}' 2>/dev/null; then
+      echo OK > '${out}'; sleep 3
+    else
+      echo FAIL > '${out}'
+    fi" &
+}
+
+@test "concurrent reclaim of a stale lock admits exactly one acquirer" {
+  local gate="${BATS_TEST_TMPDIR}/verdict-gate"
+  mkdir -p "$gate"
+  # Dead holder: `agents --json` lists no sessions (not-listed = dead).
+  mock_bin claude "if mkdir '${gate}/first' 2>/dev/null; then sleep 0.5; else sleep 1.5; fi
+echo '[]'"
+  issue_lock_acquire "$REPO_A" "$ISSUE"
+  issue_lock_update_pid "$REPO_A" "$ISSUE" "dead0000-1111-4222-8333-444455556666"
+
+  race_acquirer "${BATS_TEST_TMPDIR}/a.out"
+  race_acquirer "${BATS_TEST_TMPDIR}/b.out"
+  sleep 2.5   # both verdicts returned; any winner is still alive
+
+  local winners
+  winners=$(cat "${BATS_TEST_TMPDIR}"/[ab].out 2>/dev/null | grep -c '^OK$' || true)
+  run issue_lock_check "$REPO_A" "$ISSUE"
+  local check_status="$status"
+  wait
+
+  assert_eq "exactly one acquirer wins" "1" "$winners"
+  # The winner must actually be published as the holder (path 4 in #701:
+  # an acquirer that returns 0 without a lock on disk).
+  assert_eq "lock is held by the live winner" "0" "$check_status"
 }
