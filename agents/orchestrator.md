@@ -286,7 +286,7 @@ PR: #<pr-number> | Worktree: \`${WORKTREE}\`
 
 - **Worker unresponsive or timeout** (`watch.sh` returns `timeout`): `send-signal.sh <issue> TERM` → `sleep ${CEKERNEL_TERM_GRACE_PERIOD:-120}` → `health-check.sh <issue>`:
   - Worker still alive → `cleanup-worktree.sh --force <issue>` (kills the session)
-  - Worker dead (TERM succeeded but no completion notification) → `cleanup-worktree.sh <issue>` (plain cleanup; the reaper writes the exit record for non-TERMINATED state — ADR-0020 Phase 1)
+  - Worker dead (it consumed the TERM, or exited on its own) → `CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh <issue>`, then escalate as for **Cancelled by TERM** (below). A Worker that consumes TERM commits its progress locally before exiting, and a plain cleanup would delete that unpushed work with the worktree and branch (#715). Keeping the worktree frees the slot all the same (the reaper writes the exit record for non-TERMINATED state — ADR-0020 Phase 1); a later fresh spawn refuses to delete it (`spawn-worker.sh` exits 3, #706)
 - **Worker blocked** (`watch.sh` returns `blocked`): the Worker session was stalled on a permission dialog. `watch.sh` has already stopped the session and only then written the terminal record (`TERMINATED:blocked`) — a blocked session can still be approved via `claude attach`, so it is never recorded while alive (#703). Clean up:
 
 ```bash
@@ -295,7 +295,7 @@ cleanup-worktree.sh <issue>
 source desktop-notify.sh && desktop_notify "cekernel" "Issue #<issue> blocked (permission dialog)" ""
 source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <issue>
 ```
-- **Cancelled by TERM** (`cancelled` / `"TERM signal received"`): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree; the lock was released by `notify-complete.sh`.
+- **Cancelled by TERM** (`cancelled` / `"TERM signal received"`, or a timeout whose Worker was dead after the TERM): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree; the lock was released by `notify-complete.sh`.
 - **Session could not be stopped** (`watch.sh` returns `error` whose detail says the blocked session could not be stopped, or `cleanup-worktree.sh` exits 1 saying the session is still running): the Worker may still run, so its slot stays held. Do **not** retry cleanup or delete state files. Escalate to a human the same way as Reviewer escalation (desktop notification + issue comment naming the issue and worktree); keep the worktree and lock.
 - **Preserved worktree** (`spawn-worker.sh` exits 3): the issue already has a worktree holding work (commits, a checkpoint or uncommitted changes), typically left by a suspended or escalated Worker (#706). Do **not** retry — it will never succeed. Resume it with the command the error prints if it is on your Suspended Issues List; otherwise escalate to a human (desktop notification + issue comment naming the issue and worktree).
 - **Zombie / hang diagnosis**: `health-check.sh [issue]`; lifecycle logs live in `${CEKERNEL_IPC_DIR}/logs/` (`watch-logs.sh [issue]`) — a long-silent log suggests a hang
