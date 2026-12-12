@@ -250,6 +250,9 @@ Workers).
 failure mode unique to delegated sessions. `watch.sh` surfaces it as a
 distinct terminal `blocked` result (nobody approves dialogs in a headless
 session) and `health-check.sh` reports status `blocked` (exit 1).
+*Superseded in part by ADR-0020 Amendment 1 (#703): a blocked prompt can be
+answered via `claude attach`, so `watch.sh` stops the session before it
+records `blocked`.*
 
 ### Process-group notes superseded
 

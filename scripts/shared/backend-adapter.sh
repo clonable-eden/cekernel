@@ -48,3 +48,32 @@ if [[ ! -f "$_BACKEND_FILE" ]]; then
 fi
 
 source "$_BACKEND_FILE"
+
+# ── Adapter helper (built on the backend API, not provided by backends) ──
+
+# backend_stop_confirm <issue> <type>
+# Stop the session for <issue>/<type>, then confirm it ended. Echoes:
+#   stopped    — verdict done|stopped|not-listed|missing after the stop
+#   survived   — verifiably still alive|blocked|stale-blocked after retries
+#   unverified — any other report after retries (query-failed,
+#                unknown-value, or no output at all)
+# Always exits 0. The degradation policy is the caller's (ADR-0018): a
+# slot must not be freed while the session survives (#703).
+backend_stop_confirm() {
+  local issue="$1" type="$2"
+  backend_kill_worker "$issue" "$type" 2>/dev/null || true
+
+  local verdict="" try
+  for try in 1 2 3; do
+    verdict=$(backend_worker_status "$issue" "$type" 2>/dev/null) || true
+    case "$verdict" in
+      done|stopped|not-listed|missing) echo "stopped"; return 0 ;;
+    esac
+    [[ "$try" -lt 3 ]] && sleep 1
+  done
+  case "$verdict" in
+    alive|blocked|stale-blocked) echo "survived" ;;
+    *) echo "unverified" ;;
+  esac
+  return 0
+}
