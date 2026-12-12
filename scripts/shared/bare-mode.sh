@@ -141,7 +141,10 @@ bare_mode_add_env() {
   rm -f "$out"
   ( umask 077
     jq -n --slurpfile src "$src" --argjson add "$add" \
-      '($src[0] // {}) | .env = ((.env // {}) + $add)' > "$out" ) || return 1
+      '($src[0] // {}) | .env = ((.env // {}) + $add)' > "$out" ) || {
+    rm -f "$out"
+    return 1
+  }
 
   local flags=() skip=0 flag
   for flag in "${CEKERNEL_BARE_FLAGS[@]}"; do
