@@ -667,7 +667,10 @@ Alternatives rejected:
 
 The data-preservation check covers all three paths from Amendment 6 with
 one local rule, and it fails safe: the cost of a false positive is an
-exit 3 that a human resolves.
+exit 3 that a human resolves. One known false positive: in a repository that squash-merges,
+a merged branch is not an ancestor of the base, so its commits still count
+as work. This happens, for example, when a worktree kept with
+`CEKERNEL_KEEP_WORKTREE=true` is fresh-spawned after its issue is reopened.
 
 ## Alternatives Considered
 
