@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed
+Accepted. Implemented in #723 (runner, manifest, workflow) and #724
+(mutation witnesses, which close the coverage gaps listed below).
 
 ## Context
 
