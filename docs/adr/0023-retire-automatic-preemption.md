@@ -143,87 +143,30 @@ finish while issues remain on its Suspended Issues List.
    takes effect at the Worker's next phase boundary, which may be many
    minutes away.
 
-4. **`orchctl resume` accepts a suspended Worker, but only once its
-   Orchestrator is gone.** While the Orchestrator that suspended the
-   Worker is alive, the issue belongs to that Orchestrator's Suspended
-   Issues List, and Decision 3 guarantees that it will be resumed before
-   the Orchestrator finishes. A human resume at that point would compete
-   with the Orchestrator:
-   - the `READY` state written by `orchctl resume` occupies one of the
-     Orchestrator's slots (`spawn.sh` counts every non-`TERMINATED` state);
-   - a Worker started from the printed command joins that slot pool
-     without being watched or reviewed by the Orchestrator;
-   - the Orchestrator's own later `--resume` then fails on the issue lock
-     with exit 2, which it cannot tell apart from a full slot pool, so the
-     issue never leaves its List and the Orchestrator cannot finish.
+4. **A human can resume a suspended issue once its Orchestrator has
+   ended.** `orchctl resume` must accept a Worker that ended with
+   `cancelled:SUSPEND*`, which it rejects today (Context). Two
+   constraints bound the design:
+   - **The Orchestrator owns the issue while it is alive.** Under
+     Decision 3 it will resume the issue itself before finishing. A human
+     resume at the same time would take one of its slots, start a Worker
+     it neither watches nor reviews, and make its own later `--resume`
+     fail on the issue lock. So `orchctl resume` refuses while the owning
+     Orchestrator may be alive, and accepts only when it is verifiably
+     dead (ADR-0018 verdicts; on doubt, refuse).
+   - **The record must outlive `orchctl gc`.** A human typically runs gc
+     after an Orchestrator ends, and gc today deletes the records
+     `orchctl resume` needs while the worktree and checkpoint survive. gc
+     must keep those records while the worktree may still exist, and on
+     doubt keep them (ADR-0018). The same applies to `crashed*` records,
+     which closes the existing hole in `orchctl recover` → `resume`.
 
-   Therefore, for `TERMINATED` with a detail starting with
-   `cancelled:SUSPEND`:
-   - if the owning Orchestrator session is alive, `orchctl resume` refuses
-     with a message that the Orchestrator will resume the issue. "Alive"
-     means any verdict other than verifiably dead: the session token in
-     `orchestrator.claude-session-id` is judged with
-     `claude_bg_token_verdict`, as `orchctl gc` already does (ADR-0018).
-     `query-failed`, `unknown-value` and `stale-blocked` all count as
-     alive. Unlike gc, no triple guard is applied to `stale-blocked`,
-     because a wrong refusal is recoverable and a double resume is not;
-   - if the owning Orchestrator is verifiably dead (`done`, `stopped`,
-     `not-listed`, or no token), `orchctl resume` sets `READY` and prints
-     the `spawn-worker.sh --resume` command, as it does for `crashed*`.
-
-   This is the human path after an Orchestrator crash or kill. Under
-   Decision 3 it is the only way an Orchestrator can end with issues still
-   suspended.
-
-   **`orchctl gc` keeps the records this path needs.** Today, gc's orphan
-   sweep deletes every `worker-*` file of a `TERMINATED` Worker, and it
-   deletes a dead Orchestrator's whole session directory. After one gc
-   run, `orchctl resume` therefore reports `no worker found`, even though
-   the worktree and checkpoint survive. That is exactly the situation in
-   which a human runs gc (`orchestrator.md`: a finished Orchestrator's
-   session is reaped later by `orchctl gc`).
-
-   So gc's orphan sweep (step 4) keeps the record of a `TERMINATED` Worker whose detail starts with `cancelled:SUSPEND` or
-   `crashed`, while its worktree may still exist. It does so by
-   registering the issue in step 4's active-issues list, the same pattern
-   step 3 uses to protect live Reviewers, so its `worker-N.*`, handle,
-   pane, payload and log files are treated as active. The record is
-   released only when gc can show that the worktree is gone:
-   - step 5 reclaims the worktree (its PR merged or closed) and removes
-     the record with it, as `cleanup-worktree.sh` already does; or
-   - the record's session belongs to the repository gc runs in (the
-     `{repo}-` prefix of the session ID), and no
-     `.worktrees/issue/{N}-*` exists there.
-
-   When gc cannot decide, the record stays. That covers a session of
-   another repository, and gc run outside a git repository. This follows
-   ADR-0018's rule of not reaping on doubt. The retention applies to the
-   orphan sweep only: an explicit `cleanup-worktree.sh`, including
-   `CEKERNEL_KEEP_WORKTREE=true`, removes the record as it does today.
-   The `crashed*` records get the same treatment. This closes the
-   existing hole in the `orchctl recover` → `resume` path, where the
-   "permanent crash evidence" was protected only within the gc run that
-   created it.
-
-   **A reaped session is marked.** When step 3 reaps a dead Orchestrator's
-   session metadata, it writes `orchestrator.reaped` with the verdict and
-   the time. `orchctl resume` then judges the owning Orchestrator as
-   follows:
-   - token present → `claude_bg_token_verdict`, as above;
-   - no token, `orchestrator.reaped` present → dead;
-   - only a legacy `orchestrator.pid` → dead, as gc already treats it;
-   - neither → refuse, explaining that the Orchestrator's state is
-     unknown. This happens when a spawn succeeded but its token could
-     not be captured, so the Orchestrator may well be running.
-
-   Decision 4 is a script change to `orchctl resume` and `orchctl gc`,
-   done with TDD in the implementation. The tests switch the Orchestrator
-   session between alive and dead with the mock `claude` shim. They check
-   that `orchctl resume` still succeeds after `orchctl gc` has run, with
-   the Orchestrator alive and with it dead. They also check that gc keeps
-   a record of another repository, and every record when run outside a
-   git repository. The never-written `SUSPENDED` state is left as is;
-   removing it from the state vocabulary is a separate change.
+   The exact rules, settled during the review of this ADR, are recorded
+   in #737 as the specification for a TDD implementation: the liveness
+   table, the `orchestrator.reaped` marker and its lifecycle, the
+   retention boundaries, and the test cases. These rules are
+   implementation detail of the two constraints above, not further
+   decisions. The never-written `SUSPENDED` state is left as is.
 
 5. **Unused configuration is deprecated, not removed.** Nothing reads
    `CEKERNEL_MIN_RUNTIME` once Decision 1 lands. It is marked deprecated
@@ -362,10 +305,9 @@ would also keep the Auto-Resume ordering that defeats `orchctl suspend`.
   stop-path edge cases that came with it (#704, #712).
 - `orchctl suspend` becomes meaningful while an Orchestrator has queued
   issues, and `orchctl resume` works on a suspended Worker once its
-  Orchestrator has ended, including after `orchctl gc`.
-- `orchctl gc` no longer erases the record of a suspended or crashed
-  Worker whose worktree is still there. This fixes the existing hole in
-  `orchctl recover` → `resume`.
+  Orchestrator has ended, including after `orchctl gc` (#737).
+- The existing hole in `orchctl recover` → `resume` (gc erasing
+  `crashed*` records) is closed by the same change.
 - An Orchestrator no longer finishes with suspended issues left behind.
 - #733 has no remaining trigger: the Orchestrator never spawns an issue
   that was absent from its launch prompt.
@@ -385,12 +327,8 @@ would also keep the Auto-Resume ordering that defeats `orchctl suspend`.
   Orchestrator is alive, including when the liveness query fails. The
   human then waits for the Orchestrator, or stops it first.
 - `orchctl gc` keeps small session remnants (records only) for as long
-  as their worktrees may exist. The scope of gc's sweep grows by one
-  rule, which needs its own tests. A record that belongs to another
-  repository stays until gc runs in that repository. When the same issue
-  has records in several sessions, `orchctl resume` needs `--session`
-  to pick one; the `orchctl` skill documents this together with the
-  retention rule.
+  as their worktrees may exist, and its sweep gains a retention rule
+  with its own tests (#737).
 - A suspended high-priority issue waits behind queued low-priority ones
   (queue first, regardless of nice). This follows from treating a
   suspend as an explicit request to step aside.
