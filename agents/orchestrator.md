@@ -64,7 +64,7 @@ Ending your final turn terminates the orchestration: the session transitions to 
 
 - **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
 - Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
-- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts the issues that ended in a failure result), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
+- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#558), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
 
 ## Workflow
@@ -248,7 +248,7 @@ cat >> "${WORKTREE}/.cekernel-task.md" <<'EOF'
 Review comments are on PR #<pr-number>. Read them with `gh pr view <pr-number> --comments`.
 EOF
 spawn-worker.sh --resume <issue>
-watch.sh <issue>     # on ci-passed → Reviewer again (loop)
+watch.sh <issue> [other running issues...]   # on ci-passed → Reviewer again (loop)
 ```
 
 Track the retry count in working memory; after `CEKERNEL_REVIEW_MAX_RETRIES` reject cycles, escalate.
