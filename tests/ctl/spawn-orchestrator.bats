@@ -238,3 +238,77 @@ enqueue_capture() {
   fi
   assert_match "argv keeps --plugin-dir context" "--plugin-dir" "$argv"
 }
+
+# ── background-task env delivery (#702) ──
+# A session inherits the daemon's env, not the caller's: an env export
+# never reaches it when the daemon is already running (verified v2.1.346).
+# The env therefore travels in the session's settings (`env` key). A
+# second --settings replaces the first entirely (verified v2.1.346), so
+# exactly one merged settings file must be passed.
+
+# settings_paths_from_argv — the value(s) of every --settings flag.
+settings_paths_from_argv() {
+  local argv
+  argv=$(cat "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log")
+  printf '%s\n' "$argv" | tr ' ' '\n' | awk 'prev == "--settings" {print} {prev = $0}'
+}
+
+@test "spawn passes one --settings that disables background tasks" {
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "exit status" "0" "$status"
+
+  local paths
+  paths=$(settings_paths_from_argv)
+  assert_eq "exactly one --settings" "1" "$(printf '%s\n' "$paths" | grep -c .)"
+  assert_file_exists "settings file exists" "$paths"
+  assert_eq "background tasks disabled" "1" \
+    "$(jq -r '.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' "$paths")"
+}
+
+@test "spawn merges CEKERNEL_CLAUDE_SETTINGS into the single --settings" {
+  enqueue_capture
+  local user_settings="${BATS_TEST_TMPDIR}/user-settings.json"
+  printf '%s\n' '{"apiKeyHelper":"/bin/echo key","env":{"FOO":"bar"}}' > "$user_settings"
+  export CEKERNEL_CLAUDE_SETTINGS="$user_settings"
+  run_spawn "test prompt"
+  assert_eq "exit status" "0" "$status"
+
+  local paths
+  paths=$(settings_paths_from_argv)
+  assert_eq "exactly one --settings" "1" "$(printf '%s\n' "$paths" | grep -c .)"
+  assert_eq "apiKeyHelper kept" "/bin/echo key" "$(jq -r '.apiKeyHelper' "$paths")"
+  assert_eq "user env kept" "bar" "$(jq -r '.env.FOO' "$paths")"
+  assert_eq "background tasks disabled" "1" \
+    "$(jq -r '.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' "$paths")"
+  assert_eq "user file untouched" '{"apiKeyHelper":"/bin/echo key","env":{"FOO":"bar"}}' \
+    "$(cat "$user_settings")"
+}
+
+@test "spawn fails without spawning when CEKERNEL_CLAUDE_SETTINGS is missing or invalid" {
+  export CEKERNEL_CLAUDE_SETTINGS="${BATS_TEST_TMPDIR}/nope.json"
+  run_spawn "test prompt"
+  assert_eq "missing file fails" "1" "$status"
+  assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+
+  printf '%s\n' '{not json' > "${BATS_TEST_TMPDIR}/bad.json"
+  export CEKERNEL_CLAUDE_SETTINGS="${BATS_TEST_TMPDIR}/bad.json"
+  run_spawn "test prompt"
+  assert_eq "invalid JSON fails" "1" "$status"
+  assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+}
+
+@test "spawn writes the merged settings file readable only by the owner" {
+  enqueue_capture
+  local user_settings="${BATS_TEST_TMPDIR}/user-settings.json"
+  printf '%s\n' '{"env":{"API_KEY":"secret"}}' > "$user_settings"
+  export CEKERNEL_CLAUDE_SETTINGS="$user_settings"
+  umask 022
+  run_spawn "test prompt"
+  assert_eq "exit status" "0" "$status"
+
+  local path mode
+  path=$(settings_paths_from_argv)
+  mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
+  assert_eq "owner-only mode" "600" "$mode"
+}
