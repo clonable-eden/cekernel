@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # watch.sh — Monitor process completion via state file polling + backend verdict
 #
-# Usage: watch.sh <issue-number> [issue-number...]
+# Usage: watch.sh [--chunk <seconds>] <issue-number> [issue-number...]
+#
+# Options:
+#   --chunk <seconds> — Override CEKERNEL_WATCH_CHUNK_TIMEOUT for this
+#     call (positive integer). Used when watch.sh runs under a Monitor,
+#     whose deadline is longer than the Bash tool's (ADR-0025).
 #
 # Environment:
 #   CEKERNEL_WORKER_TIMEOUT — Process timeout in seconds (default: 3600)
@@ -28,6 +33,11 @@
 #   re-invokes watch.sh; cumulative elapsed is computed from the
 #   Worker's .spawned timestamp (not reset per invocation).
 #
+# Signals (ADR-0025): TERM/INT/HUP stop the per-issue watchers, remove
+# the result directory, print nothing, and exit 128+signal. A watcher
+# whose parent is gone (e.g. SIGKILL, which no trap can catch) exits
+# without writing state or a result.
+#
 # Outputs results to stdout as JSON Lines.
 set -euo pipefail
 
@@ -37,13 +47,25 @@ source "${SCRIPT_DIR}/../shared/session-id.sh"
 source "${SCRIPT_DIR}/../shared/worker-state.sh"
 source "${SCRIPT_DIR}/../shared/backend-adapter.sh"
 
+USAGE="Usage: watch.sh [--chunk <seconds>] <issue-number> [...]"
+CHUNK_OVERRIDE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --chunk)
+      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || {
+        echo "$USAGE (--chunk takes a positive integer)" >&2; exit 1; }
+      CHUNK_OVERRIDE="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
 ISSUE_NUMBERS=("$@")
-[[ ${#ISSUE_NUMBERS[@]} -gt 0 ]] || { echo "Usage: watch.sh <issue-number> [...]" >&2; exit 1; }
+[[ ${#ISSUE_NUMBERS[@]} -gt 0 ]] || { echo "$USAGE" >&2; exit 1; }
 
 RESULT_DIR=$(mktemp -d)
 PIDS=()
 TIMEOUT="${CEKERNEL_WORKER_TIMEOUT:-3600}"
-CHUNK_TIMEOUT="${CEKERNEL_WATCH_CHUNK_TIMEOUT:-540}"
+CHUNK_TIMEOUT="${CHUNK_OVERRIDE:-${CEKERNEL_WATCH_CHUNK_TIMEOUT:-540}}"
 STATE_POLL_INTERVAL="${CEKERNEL_STATE_POLL_INTERVAL:-5}"
 POLL_INTERVAL="${CEKERNEL_POLL_INTERVAL:-30}"
 QUERY_RETRY_MAX="${CEKERNEL_WATCH_QUERY_RETRY_MAX:-3}"
@@ -65,6 +87,17 @@ log_event() {
   if [[ -d "${CEKERNEL_IPC_DIR}/logs" ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ${event} ${detail}" >> "$log_file"
   fi
+}
+
+# ── Helper: is the watch.sh process that forked this watcher still live? ──
+# A SIGKILLed parent can linger as a zombie until reaped, so a zombie
+# counts as gone. `$$` in a subshell is still the parent's PID.
+WATCH_PID=$$
+parent_alive() {
+  local st
+  st=$(ps -o stat= -p "$WATCH_PID" 2>/dev/null) || return 1
+  st="${st// /}"
+  [[ -n "$st" && "$st" != Z* ]]
 }
 
 # Monitor each Worker in parallel
@@ -116,6 +149,7 @@ watch_one() {
     [[ $remaining -lt $wait_time ]] && wait_time=$remaining
 
     sleep "$wait_time"
+    parent_alive || exit 0
 
     chunk_elapsed=$((chunk_elapsed + wait_time))
 
@@ -156,6 +190,7 @@ watch_one() {
       if declare -F backend_worker_status >/dev/null 2>&1; then
         local wstatus
         wstatus=$(backend_worker_status "$issue" 2>/dev/null) || true
+        parent_alive || exit 0
         [[ -n "$wstatus" ]] || wstatus="missing"
         case "$wstatus" in
           alive)
@@ -171,6 +206,7 @@ watch_one() {
             # (ADR-0020 slot accounting).
             local stop_result
             stop_result=$(backend_stop_confirm "$issue" worker)
+            parent_alive || exit 0
             if [[ "$stop_result" != "stopped" ]]; then
               result="{\"issue\":${issue},\"result\":\"error\",\"detail\":\"blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone\"}"
               echo "Error: issue #${issue} blocked session could not be stopped (${stop_result}) — escalating." >&2
@@ -188,6 +224,7 @@ watch_one() {
               break
             fi
             # ADR-0020: write TERMINATED for blocked (terminal by policy)
+            parent_alive || exit 0
             worker_state_write "$issue" TERMINATED "blocked:Worker session is waiting on a permission dialog"
             result="{\"issue\":${issue},\"result\":\"blocked\",\"detail\":\"Worker session is waiting on a permission dialog\"}"
             echo "Error: issue #${issue} Worker session is blocked (permission dialog)." >&2
@@ -225,6 +262,7 @@ watch_one() {
       elif ! backend_worker_alive "$issue" 2>/dev/null; then
         worker_dead=1
       fi
+      parent_alive || exit 0
       if [[ "$worker_dead" -eq 1 ]]; then
         # ADR-0020 Phase 1: write-once — re-read state before writing.
         # If already TERMINATED, the Worker completed just before the
@@ -238,6 +276,7 @@ watch_one() {
           break
         fi
         # ADR-0020: write TERMINATED for crashed exit
+        parent_alive || exit 0
         worker_state_write "$issue" TERMINATED "crashed:${worker_detail}"
         result="{\"issue\":${issue},\"result\":\"crashed\",\"detail\":\"${worker_detail}\"}"
         echo "Error: issue #${issue} Worker process crashed (state: ${state})." >&2
@@ -267,12 +306,28 @@ watch_one() {
     fi
   fi
 
+  parent_alive || exit 0
   echo "$result" > "${RESULT_DIR}/${issue}"
   local result_value
   result_value=$(echo "$result" | jq -r '.result')
   # "watching" is exit 0 (sentinel, not an error)
   [[ "$result_value" != "timeout" && "$result_value" != "error" && "$result_value" != "crashed" && "$result_value" != "blocked" ]]
 }
+
+# ADR-0025: on TERM/INT/HUP, stop the watchers and leave nothing behind.
+# The exit matters: without it the interrupted `wait` below would fall
+# through and print partial results.
+on_signal() {
+  local pid
+  for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+  done
+  rm -rf "$RESULT_DIR"
+  exit "$1"
+}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 
 for issue in "${ISSUE_NUMBERS[@]}"; do
   watch_one "$issue" &
