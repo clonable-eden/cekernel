@@ -192,7 +192,8 @@ _transcript_derive_main_project_slug() {
   local worker_slug
   worker_slug=$(basename "$worker_dir")
   # Split at --worktrees- to get main project slug
-  # Claude Code converts both / and . to - so .worktrees/ becomes --worktrees-
+  # Claude Code converts every non-alphanumeric character (/ and . included)
+  # to -, so .worktrees/ becomes --worktrees-
   local main_slug="${worker_slug%%--worktrees-*}"
 
   if [[ "$main_slug" == "$worker_slug" ]]; then
@@ -356,7 +357,7 @@ _transcript_reviewer_in_dir() {
   [[ "$found" -gt 0 ]]
 }
 
-# transcript_locate_reviewer <issue-number> [var-dir] [claude-home]
+# transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]
 # Finds Reviewer transcripts for an issue. The Reviewer is an Orchestrator
 # subagent (ADR-0012 Amendment 2, ADR-0021), so its transcript is stored
 # under <projects>/<project>/<orchestrator UUID>/subagents/ (#770).
@@ -368,7 +369,9 @@ _transcript_reviewer_in_dir() {
 #   resolves. Issue numbers repeat across repositories, so the scan stays
 #   inside one project: project-slug if given, else the slug of the current
 #   git repository's main checkout (worktrees map to it). With neither, the
-#   scan is skipped rather than widened.
+#   scan is skipped rather than widened. Unlike
+#   _transcript_derive_main_project_slug, this does not need a Worker
+#   worktree's project dir, which may be gone or never created.
 #
 # Outputs one path per line. Returns 1 if none is found (error on stderr).
 transcript_locate_reviewer() {
@@ -401,7 +404,8 @@ transcript_locate_reviewer() {
     if [[ -z "$project_slug" ]]; then
       local common_dir
       if common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | tr '/.' '--')
+        # Claude Code maps every non-alphanumeric character to "-"
+        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
       fi
     fi
     if [[ -n "$project_slug" && -d "${projects_dir}/${project_slug}" ]]; then
@@ -410,6 +414,8 @@ transcript_locate_reviewer() {
       done < <(find "${projects_dir}/${project_slug}" -mindepth 2 -maxdepth 2 -type d -name subagents -print0 2>/dev/null | sort -z)
     elif [[ -z "$project_slug" ]]; then
       echo "transcript_locate_reviewer: project unknown (no project-slug, not in a git repository); skipped the subagent scan" >&2
+    else
+      echo "transcript_locate_reviewer: no project dir ${projects_dir}/${project_slug}; skipped the subagent scan" >&2
     fi
   fi
 
