@@ -1092,6 +1092,27 @@ make_stale_blocked_orch() {
   assert_file_exists "active worker stdout log preserved" "${session_dir}/logs/worker-622.stdout.log"
 }
 
+@test "gc removes an orphan watch stderr log and then the session dir (#765)" {
+  local session_dir="${IPC_BASE}/session-gc-765"
+  mkdir -p "${session_dir}/logs"
+  # ADR-0025: a Monitor-driven watch.sh appends its stderr here
+  echo "Watching issue #52..." > "${session_dir}/logs/watch-52.stderr"
+  run bash "$ORCHCTL" gc
+  assert_not_exists "orphan watch stderr removed" "${session_dir}/logs/watch-52.stderr"
+  assert_not_exists "session dir removed" "$session_dir"
+}
+
+@test "gc preserves the watch stderr log of an active worker (#765)" {
+  mock_claude
+  local session_dir="${IPC_BASE}/session-gc-765a"
+  mkdir -p "${session_dir}/logs"
+  echo "RUNNING:2026-02-28T10:00:00Z:working" > "${session_dir}/worker-623.state"
+  echo "$$" > "${session_dir}/handle-623.worker"
+  echo "Watching issue #623..." > "${session_dir}/logs/watch-623.stderr"
+  run bash "$ORCHCTL" gc
+  assert_file_exists "active worker watch stderr preserved" "${session_dir}/logs/watch-623.stderr"
+}
+
 # ── gc: ADR-0020 Phase 2 — reap writes TERMINATED:crashed:detected-by-gc ──
 
 @test "gc reap writes crashed:detected-by-gc for stale non-TERMINATED worker" {
