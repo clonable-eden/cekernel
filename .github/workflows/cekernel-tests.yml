@@ -44,6 +44,8 @@ jobs:
       - name: Run cekernel tests (bats)
         run: bats --recursive tests/
       - name: Check ADR numbers are unique (ADR-0024)
+        # Run even when bats failed, so a duplicate is named in the log.
+        if: always()
         run: scripts/ci/check-adr-numbers.sh
 
   # Ruleset required status check (reports success even when test is skipped)
