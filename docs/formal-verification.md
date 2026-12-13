@@ -3,6 +3,9 @@
 This document records the TLA+ proof of concept from #699. The PoC modeled
 the Worker lifecycle, the issue lock, and preemption, then used the TLC model
 checker to look for concurrency bugs that bats-core scenario tests cannot reach.
+ADR-0023 later retired automatic preemption. Slice 3 now models the
+human-initiated suspend that replaced it (`Yield.tla`, #740); the
+preemption findings below are kept as history.
 
 It adds no runtime behavior. Its outputs are the specs under
 [`spec/tla/`](../spec/tla/), the findings below, and the issues they
@@ -56,10 +59,16 @@ spec/tla/check.sh --jar /path/to/tla2tools.jar
 | `WorkerLifecycle` | `WorkerLifecycleAttachTerminatedIsFinal.cfg` | same, `TerminatedIsFinal` only | **violation** (`TerminatedIsFinal`, #703) | 873 |
 | `WorkerLifecycle` | `WorkerLifecycleAttachResultPreserved.cfg` | same, `ResultPreserved` only | **violation** (`ResultPreserved`, #703) | 880 |
 | `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
-| `Preemption` | `Preemption.cfg` | current resume | **violation** (`SuspendedEventuallyResumes`, #700) | 251 |
-| `Preemption` | `PreemptionFix700.cfg` | #700 fix | **violation** (`EveryIssueResolved`, #704) | 239 |
-| `Preemption` | `PreemptionFix704.cfg` | #700 + #704 fixes | holds | 191 |
-| `Preemption` | `PreemptionFix704NoSlotGuard.cfg` | same, with the `spawn.sh` slot guard disabled (`Mutation`), `WithinLimit` only | **violation** (`WithinLimit`) | 7 |
+| `Yield` | `Yield.cfg` | human suspend, queue-first backfill, termination (ADR-0023) | holds | 264 |
+| `Yield` | `YieldNoSlotGuard.cfg` | same, with the `spawn.sh` slot guard disabled (`Mutation`), `WithinLimit` only | **violation** (`WithinLimit`) | 5 |
+| `Yield` | `YieldNoHandover.cfg` | same, `--resume` does not acquire the lock (the #700 bug), `SuspendedEventuallyResumes` only | **violation** (`SuspendedEventuallyResumes`) | 241 |
+| `Yield` | `YieldResumeFirst.cfg` | same, Auto-Resume ignores the queue, `ResumeAfterQueue` only | **violation** (`ResumeAfterQueue`) | 24 |
+| `Yield` | `YieldNoSuspendedCheck.cfg` | same, Completion ignores the Suspended Issues List, `EveryIssueResolved` only | **violation** (`EveryIssueResolved`) | 276 |
+
+`Preemption.tla` and its four configs (`Preemption`, `PreemptionFix700`,
+`PreemptionFix704`, `PreemptionFix704NoSlotGuard`) were removed: the
+behavior they modelled was retired by ADR-0023. The #700 and #704 findings
+they produced are kept below.
 
 The models are small: two acquirers or Workers (three for the lock fix),
 two issues, and `MaxChildren = 1`. Small bounds find most interleaving bugs.
@@ -77,9 +86,10 @@ These hold for every slice unless a slice says otherwise.
 | Windows of a few milliseconds between two writes by the same script are excluded when they race an LLM step that takes seconds | Hypothesis G (`spawn.sh` READY overwriting a Worker RUNNING) | Recorded as a modeling artifact, not a bug |
 | `claude stop` may fail | `cleanup-worktree.sh` calls `backend_kill_worker ... \|\| true` | Required for #703's slot overflow and the resurrection paths |
 | A blocked session can be approved by a human | `claude attach` is the documented way to answer a background session's permission prompt ([agent-view docs](https://code.claude.com/docs/en/agent-view.md)) | `CanUnblock` constant. #703 depends on it |
-| Grace periods race freely with Worker phase boundaries | Grace is wall-clock (120 s). Phases take minutes | Either may come first. #704 depends on it |
+| Grace periods race freely with Worker phase boundaries | Grace is wall-clock (120 s). Phases take minutes | Either may come first. #704 depended on it (retired preemption path); slice 2's TERM on timeout still does |
 | Weak fairness for the Orchestrator, each Worker, and issue arrival (liveness only) | Without fairness, "nobody acts" is itself a liveness violation | Crash and blocked are excluded from the liveness slice, because they defeat progress under any fairness |
-| LLM protocol steps that `orchestrator.md` leaves unspecified are nondeterministic | How to handle `cancelled` caused by TERM; retry or escalate after a failed `--resume` | Both branches are explored |
+| LLM protocol steps that `orchestrator.md` leaves unspecified are nondeterministic | Within the queue, which issue goes first (nice order is not modeled). The preemption slice also left open how to handle `cancelled` caused by TERM and whether to retry a failed `--resume`; `orchestrator.md` now specifies both | All branches are explored |
+| A human suspends an issue at most once, and need not suspend at all | `orchctl suspend` is a human action (ADR-0023 Decision 3). Endless suspend/resume cycles are the human's choice, not a protocol defect | `Yield.tla`: `Suspend` is an environment action without fairness, bounded by `suspends` |
 | Holder values (session tokens) are never reused | Applies to the #701 symlink fix | PID holders (`$$`) carry a theoretical reuse risk for a short time |
 
 ## Spec ↔ script mapping
@@ -108,15 +118,36 @@ These hold for every slice unless a slice says otherwise.
 | `Kill` / `Reap` | `cleanup-worktree.sh` L44-47 / L65-98 |
 | `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |
 
-### Slice 3: preemption (`Preemption.tla`)
+### Slice 3: human suspend (`Yield.tla`)
+
+ADR-0023 retired the Orchestrator-initiated `Preempt` action and its
+grace-and-stop path, which `Preemption.tla` modelled (#700, #704). `Yield.tla`
+replaces it with the human yield: both issues are queued at start (no
+arrivals), and a human may suspend a running Worker once per issue.
 
 | Action | Script / protocol |
 |---|---|
-| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L44-53) |
-| `WorkerFinish` | `notify-complete.sh merged`. No signal check |
-| `SpawnFresh` / `Resume` | `spawn.sh` (L100-105 acquire; L335-338 `issue_lock_update_pid`, then rollback via `trap ERR`) |
-| `Preempt`, `GraceAfterSuspend`, `GraceAfterTerm` | `orchestrator.md` Preemption: `send-signal.sh` (overwrites), `sleep`, `health-check.sh`, `cleanup-worktree.sh --force` |
-| `Complete` | `orchestrator.md` result dispatch (`merged` / `cancelled` → Suspended Issues List) |
+| `Suspend` | `orchctl suspend` (`cmd_suspend`): writes `SUSPEND` to the signal file in READY / RUNNING / WAITING |
+| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L41-53) |
+| `WorkerFinish` | `notify-complete.sh merged`. No signal check, so a late SUSPEND stays in the signal file until cleanup |
+| `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (L93-96, exit 2), then `issue_lock_acquire` for fresh and `--resume` alike (L99-106, the #700 handover). Without the lock, `issue_lock_update_pid` (L395) fails and `trap ERR` rolls back |
+| `Resume` guard | `orchestrator.md` Auto-Resume: the queue first, the Suspended Issues List only when the queue is empty |
+| `Resume` rollback branch | `orchestrator.md` Error Handling: a non-zero exit other than the listed exit 2 cases removes the issue from the list and escalates |
+| `Complete` | `orchestrator.md` result dispatch: `merged` → cleanup; `cancelled` / SUSPEND → Suspended Issues List, no cleanup |
+| `Finish` | `orchestrator.md` Queuing / Completion: the queue and the Suspended Issues List are empty and every Worker is terminal |
+
+| Property | Kind | Witness (`Mutation`) |
+|---|---|---|
+| `WithinLimit` | invariant | `noSlotGuard` |
+| `ResumeAfterQueue` | action property | `resumeFirst` |
+| `SuspendedEventuallyResumes` | liveness | `noHandover` (#700) |
+| `EveryIssueResolved` | liveness | `noSuspendedCheck` |
+
+Probe invariants on a scratch copy of the fixed model were all refuted, so
+these states are reachable: an issue suspended; an issue suspended while
+another is queued; both issues suspended and later done; a suspended issue
+resumed and merged; a late SUSPEND left after `merged`; the Orchestrator
+finished.
 
 ## Findings and triage
 
@@ -208,7 +239,7 @@ plus a mapped-script path filter) was replaced by that ADR.
 
 ## Out of scope / next slices
 
-- Priority queue and preemption beyond one victim and one urgent issue
+- Priority (nice) order within the queue, and more than two issues
 - `/cron` and `/at` schedulers
 - Backend differences beyond the `CanUnblock` abstraction
 - Reviewer subagent flow
