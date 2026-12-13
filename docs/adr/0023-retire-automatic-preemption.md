@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted
 
 Supersedes ADR-0008 Decision 3 (Preemption via SUSPEND) and amends
 ADR-0008 Decision 4 (Auto-resume: changes the backfill order and adds a
