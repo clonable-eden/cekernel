@@ -130,7 +130,7 @@ When a slot frees, fill it in this order:
 1. Queued issue with the lowest nice value — **regardless of the nice value of suspended issues**: a human suspended them to let the queue go first
 2. Only when the queue is empty: suspended issue with the lowest nice value
 
-Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), then `watch.sh` as usual.
+Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), remove the issue from the Suspended Issues List, then `watch.sh` as usual. If it is suspended again, add it back. If the resume fails, see Error Handling (Resume of a suspended issue fails).
 
 ### process-status.sh Usage Policy
 
@@ -277,6 +277,7 @@ source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <i
 - **Cancelled by TERM** (`cancelled` / `"TERM signal received"`, or a timeout whose Worker was dead after the TERM): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree. If the Worker recorded `cancelled`, `notify-complete.sh` released the lock; otherwise (it exited without notifying) the lock is still held by a dead holder — leave it for the human, and a later spawn reclaims it as stale.
 - **Session could not be stopped** (`watch.sh` returns `error` whose detail says the blocked session could not be stopped, or `cleanup-worktree.sh` exits 1 saying the session is still running): the Worker may still run, so its slot stays held. Do **not** retry cleanup or delete state files. Escalate to a human the same way as Reviewer escalation (desktop notification + issue comment naming the issue and worktree); keep the worktree and lock.
 - **Preserved worktree** (`spawn-worker.sh` exits 3): the issue already has a worktree holding work (commits, a checkpoint or uncommitted changes), typically left by a suspended or escalated Worker (#706). Do **not** retry — it will never succeed. Resume it with the command the error prints if it is on your Suspended Issues List; otherwise escalate to a human (desktop notification + issue comment naming the issue and worktree).
+- **Resume of a suspended issue fails** (`spawn-worker.sh --resume` exits non-zero): on exit 2 (another live process holds the issue lock), retry once when the next slot frees. On exit 1 (e.g. the worktree is gone — a human may have given the issue up with `cleanup-worktree.sh`), or if the retry fails too: remove the issue from the Suspended Issues List and escalate to a human (desktop notification + issue comment naming the issue and the error). An escalated issue counts as resolved for the termination condition.
 - **Zombie / hang diagnosis**: `health-check.sh [issue]`; lifecycle logs live in `${CEKERNEL_IPC_DIR}/logs/` (`watch-logs.sh [issue]`) — a long-silent log suggests a hang
 - **CI failure**: the Worker retries up to `CEKERNEL_CI_MAX_RETRIES`, then reports `failed` — escalate to human
 - **Reviewer failure** (API outage, Agent tool error, `failed`, unrecognized line, or SECURITY WARNING in subagent result): treat as escalation (above)
