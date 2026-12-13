@@ -719,3 +719,17 @@ all_gone() {
     "$(cat "${CEKERNEL_IPC_DIR}/worker-764.state")"
   wait "$watch_pid" || true
 }
+
+@test "watch still reports results when ps is unavailable" {
+  worker_state_write 765 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-765.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 busy)]"
+  mock_bin ps 'exit 127'
+  export CEKERNEL_WORKER_TIMEOUT=600 CEKERNEL_STATE_POLL_INTERVAL=1
+  date +%s > "${CEKERNEL_IPC_DIR}/worker-765.spawned"
+
+  run timeout 30 bash "$WATCH_SCRIPT" --chunk 2 765
+  assert_eq "watch exits 0 at the chunk boundary" "0" "$status"
+  assert_match "result is watching" '"result":"watching"' "$output"
+}
