@@ -137,6 +137,146 @@ worker_state() {
   assert_eq "resume completed: exit 1" "1" "$status"
 }
 
+# ── resume: human-suspended workers (ADR-0023 Decision 4, #737) ──
+# A Worker that consumed SUSPEND ends TERMINATED/cancelled:SUSPEND*. The
+# owning Orchestrator resumes it itself while alive, so a human resume is
+# accepted only once that Orchestrator is verifiably dead.
+
+SUSPENDED_LINE="TERMINATED:2026-12-01T10:00:00Z:cancelled:SUSPEND signal received"
+
+# make_suspended_worker <orch-mode>
+#   token    — orchestrator.claude-session-id holds SESSION_TOKEN
+#   reaped   — no token, orchestrator.reaped present
+#   legacy   — only a legacy orchestrator.pid
+#   none     — no orchestrator metadata at all
+make_suspended_worker() {
+  make_worker 10 "$SUSPENDED_LINE"
+  case "$1" in
+    token)  echo "$SESSION_TOKEN" > "${IPC}/orchestrator.claude-session-id" ;;
+    reaped) printf 'verdict=done\n' > "${IPC}/orchestrator.reaped" ;;
+    legacy) echo "99999999" > "${IPC}/orchestrator.pid" ;;
+    none)   ;;
+  esac
+}
+
+assert_resume_refused() {
+  local label="$1"
+  run bash "$ORCHCTL" resume 10 --session "$SESSION"
+  assert_eq "${label}: exit 1" "1" "$status"
+  assert_eq "${label}: state unchanged" "$SUSPENDED_LINE" "$(worker_state 10)"
+}
+
+assert_resume_accepted() {
+  local label="$1"
+  run bash "$ORCHCTL" resume 10 --session "$SESSION"
+  assert_eq "${label}: exit 0" "0" "$status"
+  assert_match "${label}: state changed to READY" "^READY:" "$(worker_state 10)"
+  assert_match "${label}: prints the resume command" \
+    "spawn-worker.sh --resume 10" "$output"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is busy" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+  assert_resume_refused "busy"
+  assert_match "explains that the orchestrator resumes it" \
+    "Orchestrator" "$output"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is blocked" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 blocked)]"
+  assert_resume_refused "blocked"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is stale-blocked" {
+  # Only gc's triple guard may treat stale-blocked as reapable (ADR-0018
+  # Amendment 1); resume never does.
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 stale-blocked)]"
+  assert_resume_refused "stale-blocked"
+}
+
+@test "resume refuses a suspended worker when the agents query fails" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_fail_agents
+  assert_resume_refused "query-failed"
+}
+
+@test "resume refuses a suspended worker on an unknown orchestrator verdict" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record_pair "$SESSION_TOKEN" background /repo 1700000000000 running active)]"
+  assert_resume_refused "unknown-value"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is done" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 done)]"
+  assert_resume_accepted "done"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is stopped" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 stopped)]"
+  assert_resume_accepted "stopped"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is no longer listed" {
+  mock_claude
+  make_suspended_worker token
+  # empty queue → agents --json replies [] → not-listed
+  assert_resume_accepted "not-listed"
+}
+
+@test "resume accepts a suspended worker whose orchestrator gc already reaped" {
+  mock_claude
+  make_suspended_worker reaped
+  assert_resume_accepted "reaped"
+}
+
+@test "resume treats a legacy orchestrator.pid-only session as dead" {
+  mock_claude
+  make_suspended_worker legacy
+  assert_resume_accepted "legacy pid"
+}
+
+@test "resume refuses a suspended worker with no orchestrator metadata, explaining why" {
+  mock_claude
+  make_suspended_worker none
+  assert_resume_refused "no metadata"
+  assert_match "explains the missing orchestrator record" \
+    "Orchestrator" "$output"
+}
+
+@test "resume without --session refuses an issue recorded in two sessions and points to --session" {
+  mock_claude
+  make_suspended_worker reaped
+  local other="${IPC_BASE}/test-orchctl-mut-00000002"
+  mkdir -p "$other"
+  echo "$SUSPENDED_LINE" > "${other}/worker-10.state"
+  echo "$SESSION_TOKEN" > "${other}/orchestrator.claude-session-id"
+  # the other session's orchestrator is alive (#737: one dead, one live)
+  mock_claude_enqueue_agents     "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+
+  run bash "$ORCHCTL" resume 10
+  assert_eq "ambiguous: exit 1" "1" "$status"
+  assert_eq "state unchanged" "$SUSPENDED_LINE" "$(worker_state 10)"
+  assert_match "points to --session" "--session" "$output"
+}
+
 # ── nice ──
 
 @test "nice changes priority by name and by number" {
@@ -1247,4 +1387,215 @@ run_gc_in_repo() {
   assert_match "dry-run names the lock" "would release lock" "$output"
   run sweep_lock_exists
   assert_eq "lock preserved in dry-run" "0" "$status"
+}
+
+# ── gc: records a human resume needs survive gc (ADR-0023 Decision 4, #737) ──
+# TERMINATED records with cancelled:SUSPEND* / crashed* detail are kept
+# while their worktree may still exist. A dead orchestrator's session gets
+# an orchestrator.reaped marker (verdict, time, the session's repo root)
+# when records are kept; records are released only when step 5 reclaims
+# the worktree, or when the marker's repo root is exactly the gc repo and
+# no .worktrees/issue/{N}-* exists. On doubt, gc keeps them.
+
+GC_SUSPENDED_LINE="TERMINATED:2026-12-01T10:00:00Z:cancelled:SUSPEND signal received"
+GC_CRASHED_LINE="TERMINATED:2026-12-01T10:00:00Z:crashed:detected-by-gc"
+
+# make_dead_orch_session <session-dir> <issue> <state-line> [repo-root]
+# A session whose orchestrator token is not listed (dead) and that holds
+# one worker record. repo-root, if given, is written as spawn does.
+make_dead_orch_session() {
+  local sdir="$1" issue="$2" line="$3" root="${4:-}"
+  mkdir -p "${sdir}/logs"
+  echo "$SESSION_TOKEN" > "${sdir}/orchestrator.claude-session-id"
+  echo "1711000000" > "${sdir}/orchestrator.spawned"
+  [[ -n "$root" ]] && echo "$root" > "${sdir}/orchestrator.repo-root"
+  echo "$line" > "${sdir}/worker-${issue}.state"
+  echo "10" > "${sdir}/worker-${issue}.priority"
+  echo "worker" > "${sdir}/worker-${issue}.type"
+  echo "log" > "${sdir}/logs/worker-${issue}.log"
+}
+
+# make_gc_repo — a real git repo for gc to run in. Sets: GC_REPO, GC_ROOT
+make_gc_repo() {
+  GC_REPO="${BATS_TEST_TMPDIR}/gc-repo"
+  mkdir -p "$GC_REPO"
+  git -C "$GC_REPO" init --quiet
+  git -C "$GC_REPO" -c user.name=test -c user.email=test@test \
+    commit --allow-empty -m "initial" --quiet
+  GC_ROOT=$(git -C "$GC_REPO" rev-parse --show-toplevel)
+  export CLAUDE_JSON="${BATS_TEST_TMPDIR}/claude.json"
+  export CEKERNEL_BACKEND=headless
+}
+
+run_gc_in() {
+  local dir="$1"; shift
+  run bash -c "cd '$dir' && bash '$ORCHCTL' gc $*"
+}
+
+@test "gc keeps a suspended record of a dead orchestrator and marks the session reaped" {
+  mock_claude
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/some/repo"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  assert_eq "suspended record kept" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_file_exists "priority kept" "${IPC}/worker-10.priority"
+  assert_file_exists "log kept" "${IPC}/logs/worker-10.log"
+  assert_not_exists "orchestrator token removed" "${IPC}/orchestrator.claude-session-id"
+  assert_not_exists "repo-root metadata removed" "${IPC}/orchestrator.repo-root"
+  assert_file_exists "reaped marker written" "${IPC}/orchestrator.reaped"
+  local marker="${IPC}/orchestrator.reaped"
+  assert_eq "marker records the verdict" "verdict=not-listed" "$(grep '^verdict=' "$marker")"
+  assert_match "marker records the reap time" '^reaped_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+    "$(grep '^reaped_at=' "$marker")"
+  assert_eq "marker records the session's repo root" "repo_root=/some/repo" \
+    "$(grep '^repo_root=' "$marker")"
+}
+
+@test "gc keeps a crashed record of a dead orchestrator" {
+  mock_claude
+  make_dead_orch_session "$IPC" 10 "$GC_CRASHED_LINE" "/some/repo"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "crashed record kept" "$GC_CRASHED_LINE" "$(worker_state 10)"
+  assert_file_exists "reaped marker written" "${IPC}/orchestrator.reaped"
+}
+
+@test "orchctl resume works after gc reaped the suspended worker's orchestrator" {
+  mock_claude
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/some/repo"
+
+  run bash "$ORCHCTL" gc
+  run bash "$ORCHCTL" resume 10
+  assert_eq "resume exit 0" "0" "$status"
+  assert_match "state changed to READY" "^READY:" "$(worker_state 10)"
+}
+
+@test "gc keeps a suspended record while its orchestrator is alive, and resume still refuses" {
+  mock_claude
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/some/repo"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "suspended record kept" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_not_exists "no reaped marker for a live session" "${IPC}/orchestrator.reaped"
+
+  run bash "$ORCHCTL" resume 10
+  assert_eq "resume refused" "1" "$status"
+}
+
+@test "gc does not write a reaped marker when no record is kept" {
+  mock_claude
+  make_dead_orch_session "$IPC" 10 "TERMINATED:2026-12-01T10:00:00Z:ci-passed:pr-1" "/some/repo"
+
+  run bash "$ORCHCTL" gc
+  assert_not_exists "session dir removed" "$IPC"
+}
+
+@test "gc keeps records whose session belongs to another repo" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/another/repo"
+
+  run_gc_in "$GC_REPO"
+  assert_eq "record kept" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_file_exists "marker kept" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc keeps records whose session has no recorded repo root" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE"
+
+  run_gc_in "$GC_REPO"
+  assert_eq "record kept" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+}
+
+@test "gc keeps records of its own repo while the issue worktree exists" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "$GC_ROOT"
+  mock_bin gh 'echo OPEN'
+
+  run_gc_in "$GC_REPO"
+  assert_eq "record kept" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_file_exists "marker kept" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc releases records of its own repo once no worktree exists, then reclaims the session dir" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "$GC_ROOT"
+
+  run_gc_in "$GC_REPO"
+  assert_eq "gc exit 0" "0" "$status"
+  assert_not_exists "session dir removed (records and marker gone)" "$IPC"
+}
+
+@test "gc --dry-run reports releasable records without removing them" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "$GC_ROOT"
+  printf 'verdict=not-listed\nreaped_at=2026-12-01T10:00:00Z\nrepo_root=%s\n' "$GC_ROOT" \
+    > "${IPC}/orchestrator.reaped"
+  rm -f "${IPC}/orchestrator.claude-session-id" "${IPC}/orchestrator.repo-root" \
+    "${IPC}/orchestrator.spawned"
+
+  run_gc_in "$GC_REPO" --dry-run
+  assert_eq "record still present" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_file_exists "marker still present" "${IPC}/orchestrator.reaped"
+  assert_match "reports the record" "would remove orphan IPC file: .*worker-10.state" "$output"
+  assert_match "reports the marker" "would remove reaped marker: .*orchestrator.reaped" "$output"
+}
+
+@test "gc --dry-run reports records the same run would release right after reaping their orchestrator" {
+  # The real run writes orchestrator.reaped in step 3 and releases in
+  # step 4; --dry-run writes nothing, yet must report the same outcome.
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "$GC_ROOT"
+
+  run_gc_in "$GC_REPO" --dry-run
+  assert_eq "record still present" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_not_exists "no marker written" "${IPC}/orchestrator.reaped"
+  assert_match "reports the record" "would remove orphan IPC file: .*worker-10.state" "$output"
+  assert_match "reports the log" "would remove orphan log: .*worker-10.log" "$output"
+  assert_match "reports the marker" "would remove reaped marker: .*orchestrator.reaped" "$output"
+}
+
+@test "gc --dry-run reports nothing to release when the same run would keep the record" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/another/repo"
+
+  run_gc_in "$GC_REPO" --dry-run
+  if [[ "$output" == *"worker-10.state"* ]]; then
+    echo "FAIL: a kept record was reported for removal" >&2
+    return 1
+  fi
+}
+
+@test "gc sweep reclaims a kept record, its marker, and the session dir with the worktree" {
+  mock_claude
+  # cleanup-worktree.sh derives its IPC dir from CEKERNEL_VAR_DIR
+  # (session-id.sh), not from the CEKERNEL_IPC_BASE test override: align
+  # the two so the sweep's cleanup reaches this session.
+  export CEKERNEL_IPC_BASE="${CEKERNEL_VAR_DIR}/ipc"
+  IPC="${CEKERNEL_IPC_BASE}/${SESSION}"
+  make_sweep_repo 42
+  make_dead_orch_session "$IPC" 42 "$GC_SUSPENDED_LINE" "$SWEEP_ROOT"
+  mock_bin gh 'echo MERGED'
+
+  run_gc_in_repo
+  assert_eq "gc exit 0" "0" "$status"
+  assert_not_exists "worktree removed" "$SWEEP_WT"
+  assert_not_exists "record removed" "${IPC}/worker-42.state"
+  assert_not_exists "marker removed with the last record" "${IPC}/orchestrator.reaped"
+
+  # cleanup-worktree.sh retains the lifecycle log for the orphan sweep,
+  # which ran before the worktree sweep: the next gc reclaims the dir.
+  run_gc_in_repo
+  assert_not_exists "session dir removed by the next gc" "$IPC"
 }

@@ -345,6 +345,32 @@ commit_settings() {
   assert_file_exists "worktree preserved" "${TMP}/repo/.worktrees/issue/42-test-issue/.cekernel-task.md"
 }
 
+# ── Slot accounting of a human resume (#737) ──
+# `orchctl resume` writes READY:resume-requested into the suspended
+# issue's own session; that READY already holds one of the session's
+# slots, so the printed `spawn-worker.sh --resume` counts it. Near the
+# limit the printed command exits 2 — existing behavior, pinned here.
+
+@test "spawn.sh --resume counts the READY state orchctl resume wrote toward capacity" {
+  run_spawn
+  assert_eq "fresh spawn exits 0" "0" "$status"
+  lock_api issue_lock_release   # SUSPEND → cancelled released the lock
+
+  local ipc_dir
+  ipc_dir=$(find "${CEKERNEL_VAR_DIR}/ipc" -maxdepth 1 -type d -name "test-spawn-*" | head -1)
+  echo "READY:2026-12-01T10:00:00Z:resume-requested" > "${ipc_dir}/worker-42.state"
+  echo "RUNNING:2026-12-01T10:00:00Z:phase1:implement" > "${ipc_dir}/worker-100.state"
+
+  # READY(42) + RUNNING(100) = 2 active: at MAX=2 the resume is refused...
+  run bash -c "cd '${TMP}/repo' && CEKERNEL_MAX_ORCH_CHILDREN=2 bash '${SPAWN_SCRIPT}' --agent worker --resume 42 main"
+  assert_eq "resume refused at capacity" "2" "$status"
+
+  # ...and one slot more lets it through.
+  mock_claude_enqueue_short_id "cafef00d"
+  run bash -c "cd '${TMP}/repo' && CEKERNEL_MAX_ORCH_CHILDREN=3 bash '${SPAWN_SCRIPT}' --agent worker --resume 42 main"
+  assert_eq "resume succeeds below capacity" "0" "$status"
+}
+
 # ── Fresh spawn must not destroy a preserved worktree (#706) ──
 # A lock "retained" across ci-passed / escalation (or released by a
 # SUSPEND) names a Worker that has already exited, so another Orchestrator

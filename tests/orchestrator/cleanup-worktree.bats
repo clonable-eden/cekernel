@@ -368,3 +368,37 @@ fi"
   assert_not_exists "state file removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
   assert_not_exists "worktree removed" "$worktree"
 }
+
+# ── reaped-session marker (#737) ──
+# orchctl gc leaves orchestrator.reaped in a dead orchestrator's session
+# while it keeps resume records; the side that removes the last record
+# removes the marker too, so the session dir can be reclaimed.
+
+@test "cleanup of the last kept record removes the reaped marker and the session dir" {
+  local issue="310"
+  setup_worktree "$issue" >/dev/null
+  mkdir -p "$CEKERNEL_IPC_DIR"
+  echo "TERMINATED:2026-12-01T10:00:00Z:cancelled:SUSPEND signal received" \
+    > "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  printf 'verdict=done\nrepo_root=/x\n' > "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+
+  run bash "$CLEANUP_SCRIPT" "$issue"
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "session dir removed with its marker" "$CEKERNEL_IPC_DIR"
+}
+
+@test "cleanup keeps the reaped marker while another kept record remains" {
+  local issue="311"
+  setup_worktree "$issue" >/dev/null
+  mkdir -p "$CEKERNEL_IPC_DIR"
+  echo "TERMINATED:2026-12-01T10:00:00Z:cancelled:SUSPEND signal received" \
+    > "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  echo "TERMINATED:2026-12-01T10:00:00Z:crashed:detected-by-gc" \
+    > "${CEKERNEL_IPC_DIR}/worker-312.state"
+  printf 'verdict=done\nrepo_root=/x\n' > "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+
+  run bash "$CLEANUP_SCRIPT" "$issue"
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_file_exists "marker kept for the remaining record" \
+    "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+}

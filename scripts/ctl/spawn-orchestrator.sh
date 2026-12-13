@@ -84,6 +84,17 @@ CEKERNEL_SHARED_SCRIPTS="$(cd "${SCRIPT_DIR}/../shared" && pwd)"
     "$CEKERNEL_SHARED_SCRIPTS"
 } > "${CEKERNEL_IPC_DIR}/env.sh"
 
+# NOTE: every file this script writes into ${CEKERNEL_IPC_DIR} must also
+# be listed in the dead-orchestrator metadata sweep of `orchctl gc`
+# (step 3), or the session dir can never be removed (#742).
+
+# ── Record the session's repo root (#737) ──
+# orchctl gc copies it into orchestrator.reaped so that suspended/crashed
+# records are released only by a gc running in the same repo. Written
+# before the spawn so that a session whose token capture fails still
+# names its repo.
+printf '%s\n' "$REPO_ROOT" > "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
+
 # ── Launch Orchestrator as a background agent session ──
 # Subshell exports are best-effort (reach auto-started daemons only).
 # The reliable env channel is env.sh above — the Orchestrator sources it.
