@@ -157,11 +157,14 @@ make_subagent() {
 }
 
 @test "locate_reviewer derives the project from the current git repository" {
-  local repo="${BATS_TEST_TMPDIR}/work.d/repo"
+  # Claude Code maps every non-alphanumeric character of the path to "-"
+  # (verified on claude 2.1.346: my_repo.x -> my-repo-x).
+  local repo="${BATS_TEST_TMPDIR}/work.d/my_repo"
   mkdir -p "$repo"
   git -C "$repo" init -q
   local slug
-  slug=$(cd "$repo" && pwd -P | tr '/.' '--')
+  slug=$(cd "$repo" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
+  assert_match "slug maps . and _ to -" "-work-d-my-repo$" "$slug"
   local sub="${CLAUDE_HOME}/projects/${slug}/${ORCH_UUID}/subagents"
   local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
   make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
