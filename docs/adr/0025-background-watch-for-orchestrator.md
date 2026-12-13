@@ -168,7 +168,7 @@ an event.
      unverified points below.
      - *Amended at merge (#675):* the dogfood ran an Orchestrator-
        configured `--bg` session, not a full Orchestrator with Workers.
-       This container reaches no foreign GitHub repo. With the foreground
+       The dogfood environment could not reach a foreign GitHub repo. With the foreground
        procedure kept as the fallback, Phase 1 merged on that evidence.
        A full Orchestrator run moves to Phase 2. Results are under
        *Platform Constraints*.

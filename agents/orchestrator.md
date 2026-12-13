@@ -92,7 +92,7 @@ When you are woken:
 | A result line for issue N (any `result` other than `watching`) | Handle it as in Workflow below |
 | `"result":"watching"` for issue N | Start a new Monitor for N |
 | The Monitor for N expired, or ended without a result line, the **first** time in a row | Run `source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh` in the foreground (STOP on failure), then start a new Monitor for N |
-| The **second** consecutive ending without a result line for N (takes precedence over the row above) | Run `watch.sh N` once in the foreground (below) and act on its output and exit code. Its stderr shows the cause. If it returns `watching`, start a new Monitor for N and reset the count |
+| The **second** consecutive ending without a result line for N (takes precedence over the row above) | Run `watch.sh N` once in the foreground (below) and act on its output and exit code. Its stderr shows the cause. If it returns `watching`, start a new Monitor for N and reset the count. If it prints no result line, do not re-arm: escalate N as in Error Handling (*Session could not be stopped*: desktop notification + issue comment), keeping its worktree and lock |
 
 ### Foreground (fallback)
 
