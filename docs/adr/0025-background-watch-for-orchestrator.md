@@ -259,9 +259,15 @@ Not yet verified (Phase 1 dogfood items):
 - which signal the deadline sends and whether it reaches the process
   group. Item 5's liveness check covers any signal, except for a single
   in-flight call.
+- several Monitors delivering events close together *(settled by
+  Amendment 1: S1)*
+- an event arriving mid-turn, for example while the Reviewer subagent
+  runs *(settled by Amendment 1: S1)*
 - the monitor-expiry notice re-invoking the session
-
-Amendment 1 records which of these Phase 2 settled.
+- behavior across a daemon restart *(settled by Amendment 1: S4 — the
+  session itself ends)*
+- a real Orchestrator model ending its turn rather than polling
+  *(settled by Amendment 1: S1)*
 
 ## Alternatives Considered
 
@@ -362,7 +368,8 @@ container (#766 comment 7672551858).
    the fallback only.** S1–S3 meet the Phase 2 criterion. Status moves to
    Accepted.
 2. **S4 is outside this ADR's scope, and no watchdog is added.**
-   - The isolation ran three `--bg` sessions under one daemon: one
+   - Both observations used a transient daemon (started on demand by
+     `claude --bg`). The isolation ran three `--bg` sessions under it: one
      waiting on a Monitor, one blocked on a permission prompt, and one
      idle. All three died 50–70s after the stop.
    - So what dies is the session, not the Monitor. A watchdog inside the
@@ -374,10 +381,13 @@ container (#766 comment 7672551858).
        `TERMINATED:…:crashed:detected-by-gc`.
      - It writes `orchestrator.reaped` and keeps the records that
        `orchctl resume` needs (ADR-0023 Decision 4).
-   - The isolation did not exercise the issue lock or the worktree. The
-     lock holder is judged by the same token verdict (`issue-lock.sh`), so
-     a `not-listed` holder is reaped. The worktree
-     is kept for resume, as by design.
+   - The isolation did not exercise the issue lock or the worktree.
+     - The lock holder is judged by the same token verdict
+       (`issue-lock.sh`), so a `not-listed` holder's lock is reclaimed.
+     - That happens only at the next `orchctl gc` (step 2) or the next
+       acquire of that issue's lock (a spawn or resume). Until then the
+       lock stays, which is why the S4 run cleaned it by hand.
+     - The worktree is kept for resume, as by design.
    - The facts are in `docs/claude-code-constraints.md` (Background Agent
      Sessions).
 3. **A slot is backfilled after the finished issue is handled.**
@@ -400,6 +410,11 @@ container (#766 comment 7672551858).
 - whether unredirected stderr lines become events
 - which signal the deadline sends and whether it reaches the process
   group
+- a daemon stop on a non-transient (installed) daemon, and why sessions
+  end about 60s after the stop. The cause may be `--keep-workers` with a
+  transient daemon, a fixed grace period, or the absence of a successor
+  daemon. None of these would change Decision 2: whatever ends the
+  session also ends anything running inside it.
 - permission prompts outside auto mode
   - In the S4 isolation, under the same allow rules, the item 2 command
     ran without a prompt under a Monitor.

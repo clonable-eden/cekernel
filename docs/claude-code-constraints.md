@@ -348,14 +348,21 @@ Verified 2026-07-07 (31-minute busy probe, session `cada4872`):
 - **Retention**: `agents --json --all` still listed sessions ~3 weeks old.
 
 Verified 2026-12-13 (v2.1.346, ADR-0025 Phase 2 S4, #766):
-- **`claude daemon stop --keep-workers --any` ends every `--bg` session
-  about 60 seconds later.** The daemon itself exits within 10 seconds.
+- **On a transient daemon (`origin=transient`, started on demand by
+  `claude --bg`, hence `--any`), `claude daemon stop --keep-workers --any`
+  ended every `--bg` session about 60 seconds later.** Seen twice: the
+  #766 dogfood and a three-session isolation. The daemon itself exits
+  within 10 seconds.
   Its sessions die 50–70 seconds after the stop, whatever their state:
   - working, including one waiting on a Monitor;
   - blocked on a permission prompt;
   - idle (`done`).
   A Monitor's command (`watch.sh`) dies with its session. `--keep-workers`
   did not keep them, and no new daemon started.
+  - Why about 60 seconds is not known. Candidates: `--keep-workers`
+    combined with a transient daemon, a fixed grace period, or the absence
+    of a successor daemon.
+  - A non-transient (installed) daemon was not tested.
 - **Dead sessions are absent from a later `claude agents --json`**, so the
   ADR-0018 verdict for their tokens is `not-listed`. `orchctl gc` treats
   them as verifiably dead: their Workers are recorded as
