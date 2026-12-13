@@ -98,8 +98,29 @@ the spawned process's environment keeps Bash calls truly in the foreground.
   spawn-orchestrator.sh uses it for
   `${CEKERNEL_IPC_DIR}/orchestrator.settings.json`. The
   "foreground watch" instructions in orchestrator.md stay as the
-  agent-level baseline. `--bare` with `--settings` env is unverified
+  agent-level fallback (ADR-0025). `--bare` with `--settings` env is unverified
   (needs API-key auth)
+- **The Monitor tool survives the flag and is how Orchestrators wait**
+  (ADR-0025; #675 probes and Phase 1 dogfood, v2.1.346).
+  - With `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `run_in_background`
+    is gone but Monitor stays available, as the [env-vars docs](https://code.claude.com/docs/en/env-vars)
+    state ("MCP tasks and the Monitor tool still run in the background").
+  - Under `--bg`, a Monitor with `timeout_ms: 1800000` is accepted
+    ("timeout 30m") and ran past 11 minutes. The 10-minute cap the
+    [tools reference](https://code.claude.com/docs/en/tools-reference)
+    gives for `-p` runs did not apply.
+  - A command that prints one line and exits wakes the session whose turn
+    had ended, with a notice of the form `stream ended; event: <line>`.
+    While the Monitor runs, `claude agents` reports `busy` / `working`.
+  - A Monitor command uses the Bash permission rules. A nested command
+    (`$(...)`) cannot be checked and raises a permission prompt, which
+    blocks an unattended session.
+  - An agent gets Monitor only when its `tools` frontmatter lists it.
+    Verified for `--agent cekernel:orchestrator` under `--plugin-dir`.
+  - Without the flag, a background Bash completion also re-invoked a
+    session whose turn had ended (#675 probe 1). The flag stays for the
+    reasons in ADR-0025: sequential scripts, foreground Reviewer, no
+    silent background time limit.
 
 **References**:
 [anthropics/claude-code#21048](https://github.com/anthropics/claude-code/issues/21048),

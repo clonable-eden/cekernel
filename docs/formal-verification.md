@@ -80,7 +80,7 @@ These hold for every slice unless a slice says otherwise.
 
 | Assumption | Basis | Consequence if false |
 |---|---|---|
-| A single Orchestrator runs its scripts **sequentially** | Bash tool calls run sequentially ([agent-loop docs](https://code.claude.com/docs/en/agent-sdk/agent-loop.md), and observed directly). `spawn-orchestrator.sh` passes `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in the session's `--settings` `env`, which reaches the session regardless of daemon state (verified v2.1.346, #702; the `--bare` path is unverified) | Hypotheses A and H (concurrent `spawn.sh` in one session) become reachable |
+| A single Orchestrator runs its scripts **sequentially**, except `watch.sh`, which may run concurrently under a Monitor (one per issue, writing only that issue's files; ADR-0025 item 4) | Bash tool calls run sequentially ([agent-loop docs](https://code.claude.com/docs/en/agent-sdk/agent-loop.md), and observed directly). `spawn-orchestrator.sh` passes `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in the session's `--settings` `env`, which reaches the session regardless of daemon state (verified v2.1.346, #702; the `--bare` path is unverified) | Hypotheses A and H (concurrent `spawn.sh` in one session) become reachable |
 | Different Orchestrators (sessions) run concurrently | `/dispatch`, `/cron`, and manual `/orchestrate` can overlap | Used by the lock model, since the lock is global per repo × issue |
 | One filesystem operation is one atomic step where a race was suspected | Lock (`mkdir`, `cat`, `rm`, `rmdir`, `>` split into truncate + write), `watch.sh` re-read/write, Worker state write (check + `mv`) | Coarser steps hide races. The `NoResurrection` violation in `WorkerLifecycle.cfg` only appeared after the Worker write was split into two steps |
 | Windows of a few milliseconds between two writes by the same script are excluded when they race an LLM step that takes seconds | Hypothesis G (`spawn.sh` READY overwriting a Worker RUNNING) | Recorded as a modeling artifact, not a bug |
@@ -112,8 +112,8 @@ These hold for every slice unless a slice says otherwise.
 | `Spawn` | `spawn.sh` L72-93 (slot count), L173 NEW, L341 READY, folded into one step |
 | `WorkerIntend` + `WorkerCommit` | `phase-transition.sh` → `worker_state_write` (tmp + `mv`), and `notify-complete.sh` L29 |
 | `WorkerBlock` / `WorkerUnblock` | permission dialog / `claude attach` approval |
-| `Watch` | `watch.sh` L158-166 (state poll), L184-286 (verdict) |
-| `Reread` + `WriteTerminated` | `watch.sh` L219-228 (blocked), L271-280 (crashed) |
+| `Watch` | `watch.sh` L162-170 (state poll), L188-290 (verdict) |
+| `Reread` + `WriteTerminated` | `watch.sh` L223-232 (blocked), L275-284 (crashed) |
 | `Timeout` | `watch.sh` timeout → `orchestrator.md` TERM → grace → `health-check.sh` → `--force` |
 | `Kill` / `Reap` | `cleanup-worktree.sh` L44-47 / L65-98 |
 | `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |
