@@ -177,11 +177,12 @@ Known characteristics:
   repeated here.`, and the report arrives as a separate hand-back message.
   The docs name no setting that disables or forces it.
 - **Output scanning** ([sub-agents](https://code.claude.com/docs/en/sub-agents),
-  "Subagent output scanning"): a report that imitates control tags, has
-  lines starting `Human:` / `Assistant:`, or mentions `bypassPermissions` /
-  `--dangerously-skip-permissions` gets a line starting `[harness: subagent
-  output matched instruction-shaped pattern(s):` prepended to it, and the
-  tags are neutralized; the scan "never removes or
+  "Subagent output scanning"): tag imitation (e.g. `<system-reminder>`)
+  and lines starting `Human:` / `Assistant:` are neutralized with a
+  backslash; tag imitation or a mention of `bypassPermissions` /
+  `--dangerously-skip-permissions` also gets a line starting `[harness:
+  subagent output matched instruction-shaped pattern(s):` prepended to the
+  report; the scan "never removes or
   rewords anything". Observed on the hand-back message, not the tool
   result, where the harness also nests the whole report, indented, under a
   `[Subagent hand-back]` header. The docs name no "SECURITY WARNING" label, so where such a
