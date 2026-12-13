@@ -49,6 +49,21 @@ OWN_METADATA=(
   "${CEKERNEL_IPC_DIR}/env.sh"
   "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
 )
+
+# A session dir that already holds launch metadata belongs to an earlier
+# launch that may still be running (#749): writing env.sh would change
+# its environment, and the cleanup above would delete its files. Refuse
+# before the trap is armed, touching nothing; a new launch starts from
+# Step D (a fresh session dir).
+for _existing in "${OWN_METADATA[@]}" "${CEKERNEL_IPC_DIR}/orchestrator.claude-session-id"; do
+  if [[ -e "$_existing" ]]; then
+    echo "Error: ${CEKERNEL_IPC_DIR} already holds orchestrator metadata" \
+      "($(basename "$_existing")) from an earlier launch; start a new" \
+      "session (new CEKERNEL_SESSION_ID) instead of reusing it." >&2
+    exit 1
+  fi
+done
+
 SESSION_MAY_EXIST=0
 _spawn_orchestrator_on_exit() {
   local rc=$?
