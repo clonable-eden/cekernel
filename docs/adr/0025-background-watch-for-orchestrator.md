@@ -77,24 +77,35 @@ an event.
      `watching` forever without failing.
      - `verify-env.sh` prints nothing on success, so it adds no event.
      - On failure it exits 1 with no stdout.
-   - stderr is redirected to a log file, so only `watch.sh`'s result
-     JSON on stdout can become an event. The docs say a Monitor feeds
-     back "each output line" without saying whether stderr counts.
+   - `watch.sh`'s stderr is redirected to a log file, so its progress
+     lines cannot become events. The docs say a Monitor feeds back
+     "each output line" without saying whether stderr counts.
+     `verify-env.sh`'s stderr is deliberately left unredirected: if
+     stderr does produce events, a failed environment check wakes the
+     Orchestrator, which is the wanted behavior.
    - `--chunk` is a new `watch.sh` flag (item 5). It replaces an
      environment-variable prefix, which an allow rule may not match.
      The permission docs say an allow rule "matches past only certain
      known-safe variables".
-   - The chunk (25 min) is meant to end before the Monitor's 30-minute
-     deadline. It is not a guarantee. `watch.sh` counts sleep time
+   - The chunk (25 min) is meant to end before the Monitor deadline,
+     which the docs put at 30 minutes (unverified for `--bg`, see
+     *Platform Constraints*). It is not a guarantee. `watch.sh` counts sleep time
      only, and slow `claude agents` calls stretch a chunk in wall-clock
      time.
    - **Waking:**
      - On a result line, the Orchestrator acts on the result.
-     - On `watching`, on a monitor-expiry notice, or on the Monitor
-       ending without a result line, it starts a new Monitor for that
-       issue. A `verify-env.sh` failure ends the Monitor with no result
-       line. The Orchestrator then runs `verify-env.sh` in the
-       foreground and stops on failure, as today.
+     - On `watching`, it starts a new Monitor for that issue.
+     - On a monitor-expiry notice, or on the Monitor ending without a
+       result line, it first runs `verify-env.sh` in the foreground and
+       stops on failure, as today. Otherwise it starts a new Monitor.
+     - **Re-arming is capped.** After two consecutive endings without a
+       result line for the same issue, the Orchestrator runs one
+       foreground `watch.sh N` (the item 6 fallback) and acts on its
+       output and exit code. This covers a failure that would repeat on
+       every re-arm, such as `set -e` aborting, a denied permission, a
+       failed redirect, or a SIGKILL. The foreground run surfaces its
+       stderr, so the cause becomes visible instead of looping
+       silently.
 3. **One Monitor per Worker, not one per batch.** Each Worker's result
    wakes the Orchestrator on its own, so a slot is backfilled as soon as
    its Worker finishes.
@@ -106,9 +117,15 @@ an event.
    - The Orchestrator acts on issue N only after N's watch has stopped,
      so a watch and a foreground action never target the same issue.
      "Stopped" has to include the case where the Monitor deadline kills
-     the watch. `watch.sh` runs one child per issue (`watch_one &`), and
-     the docs do not say whether the deadline kills the whole process
-     group. Item 5 therefore makes `watch.sh` stop its children itself.
+     the watch. `watch.sh` runs one child per issue (`watch_one &`). The
+     docs say neither which signal the deadline sends nor whether it
+     kills the process group. Item 5 therefore makes each child stop
+     when its parent is gone, whatever the signal.
+     - One gap remains. A command substitution already running inside a
+       child (`backend_worker_status`, `backend_stop_confirm`) can
+       finish after the parent dies. Each is a single bounded call. The
+       `TERMINATED` write sits in the child itself, which has stopped, so
+       write-once holds.
    - Each watch writes only its own issue's files:
      - the state file (`TERMINATED` for `crashed` / `blocked`)
      - its `logs/worker-N.log` lines
@@ -118,11 +135,18 @@ an event.
      guard never admits more Workers than the limit.
    - `spawn.sh` itself still never runs concurrently, so Hypotheses A
      and H stay unreachable.
-5. **`watch.sh` gets two small changes, both under TDD.**
-   - A `--chunk <seconds>` flag. It overrides
-     `CEKERNEL_WATCH_CHUNK_TIMEOUT` for one call.
-   - A TERM/INT/HUP trap that stops its `watch_one` children before it
-     exits, so no orphaned watcher outlives a killed call.
+5. **`watch.sh` gets three small changes, all under TDD.**
+   - A `--chunk <seconds>` flag that overrides
+     `CEKERNEL_WATCH_CHUNK_TIMEOUT` for one call. A value that is not a
+     positive integer is a usage error (exit 1).
+   - A parent-liveness check in each `watch_one` loop iteration.
+     - It compares `kill -0` against the parent PID, saved before the
+       fork.
+     - A child whose parent is gone exits without writing anything.
+     - This works for any signal, SIGKILL included.
+   - A TERM/INT/HUP trap. It stops the children, removes `RESULT_DIR`,
+     and exits 143. Without the `exit`, the interrupted `wait` would
+     fall through and print partial results.
 
    The state-file protocol, the verdict handling, and the result format
    do not change.
@@ -145,7 +169,8 @@ an event.
 > Rule of Parsimony: "Write a big program only when it is clear by demonstration that nothing else will do."
 
 No new process, state file, or lock. `watch.sh` is reused as the event
-source. Its only changes are a flag and a cleanup trap (item 5). The
+source. Its only changes are a flag, a liveness check, and a cleanup
+trap (item 5). The
 rest is Orchestrator configuration and instructions.
 
 > Rule of Economy: "Programmer time is expensive; conserve it in preference to machine time."
@@ -161,9 +186,10 @@ each stdout line as an event, so the two connect with no adapter.
 > Rule of Repair: "When you must fail, fail noisily and as soon as possible."
 
 The flag, which turns the known stall classes into foreground behavior,
-stays in place. The Monitor's 30-minute deadline gives every wait a
-bounded end with a notice. A Worker that produces no result still
-surfaces to the Orchestrator within half an hour.
+stays in place. If the Monitor deadline and its expiry notice behave as
+documented (Phase 1 checks both), every wait has a bounded end with a
+notice. The re-arm cap (item 2) turns a failure that repeats on every
+re-arm into a visible foreground run.
 
 ### Platform Constraints
 
@@ -174,11 +200,6 @@ Observed on v2.1.346:
 - **The session is `busy/working` while it waits** (verdict `alive`), so
   `orchctl` and the scheduler do not mistake a waiting Orchestrator for
   a finished one.
-- **The Monitor deadline is capped at 30 minutes** in a `--bg` session.
-  The [tools reference](https://code.claude.com/docs/en/tools-reference)
-  caps it at 10 minutes for a non-interactive `-p` run. Item 2 assumes
-  the Orchestrator runs under `--bg`, as `spawn-orchestrator.sh`
-  launches it. A future `-p` path would need a chunk below 600s.
 - **Monitor stays available with the flag set.** This rests on the
   env-vars docs and on probe 3 in #675, which is the primary evidence if
   the docs' wording changes.
@@ -189,12 +210,24 @@ Monitor or `--bg` sessions work.
 
 Not yet verified (Phase 1 dogfood items):
 
+- **the Monitor deadline in a `--bg` session**
+  - The [tools reference](https://code.claude.com/docs/en/tools-reference)
+    gives "at most 30 minutes, and at most 10 minutes in a
+    non-interactive run given a single prompt with `-p`" without saying
+    which applies to `--bg`. Probe 3 ran only 90 seconds.
+  - Phase 1 checks that `timeout_ms: 1800000` is accepted and that a
+    Monitor running past 10 minutes is not killed.
+  - If `--bg` turns out to be capped at 10 minutes, the chunk drops below
+    600s (for example 540, today's foreground value). Wakes per hour
+    then match today's, and only the backfill gain remains.
+
 - the item 2 command running without a permission prompt, in both local
   and plugin mode
 - a `verify-env.sh` failure inside the Monitor waking the Orchestrator
 - whether stderr lines become events (item 2 redirects them either way)
-- whether the deadline kills the whole process tree (item 5 makes this
-  moot)
+- which signal the deadline sends and whether it reaches the process
+  group. Item 5's liveness check covers any signal, except for a single
+  in-flight call.
 - several Monitors delivering events close together
 - an event arriving mid-turn, for example while the Reviewer subagent
   runs
