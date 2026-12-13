@@ -98,3 +98,59 @@ setup() {
   assert_eq "exit 0" "0" "$status"
   assert_match "finds orchestrator transcript" "agent-010\.jsonl" "$output"
 }
+
+# ── Reviewer subagent transcripts (#770) ──
+# The Reviewer runs as an Orchestrator subagent (ADR-0012 Amendment 2), so
+# its transcript lives under <project>/<orchestrator UUID>/subagents/ with
+# a sibling agent-<id>.meta.json naming the agent type.
+
+ORCH_UUID="cccc2222-3333-4444-8555-666677778888"
+
+# make_subagent <dir> <name> <agentType> <prompt>
+make_subagent() {
+  mkdir -p "$1"
+  printf '{"agentType":"%s","description":"Review PR"}\n' "$3" > "$1/$2.meta.json"
+  printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$4" > "$1/$2.jsonl"
+}
+
+@test "locate_reviewer finds the Reviewer subagent transcript via the orchestrator UUID" {
+  echo "$ORCH_UUID" > "${IPC_DIR}/orchestrator.claude-session-id"
+  touch "${IPC_DIR}/worker-42.spawned"
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "cekernel:reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$sub" agent-r43 "cekernel:reviewer" "Review PR #51 for issue #43. The PR base branch is main."
+  make_subagent "$sub" agent-x42 "general-purpose" "Review PR #50 for issue #42."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the issue-42 reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer does not match an issue number that is a prefix of another" {
+  echo "$ORCH_UUID" > "${IPC_DIR}/orchestrator.claude-session-id"
+  touch "${IPC_DIR}/worker-42.spawned"
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r420 "reviewer" "Review PR #60 for issue #420. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_reviewer scans all subagent dirs when no orchestrator UUID is recorded" {
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "found by scan" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer returns exit 1 when no Reviewer transcript exists" {
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_reviewer rejects a non-numeric issue number" {
+  run transcript_locate_reviewer abc "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
