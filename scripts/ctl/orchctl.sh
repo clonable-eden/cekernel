@@ -878,6 +878,14 @@ cmd_gc() {
     gc_root=$(resolve_repo_root)
   fi
 
+  # _gc_state_issue <path/worker-N.state> — print N
+  _gc_state_issue() {
+    local name
+    name=$(basename "$1")
+    name="${name#worker-}"
+    echo "${name%.state}"
+  }
+
   # ── Helper: is this record needed by a human resume? (#737) ──
   # TERMINATED with cancelled:SUSPEND* (ADR-0023 human yield) or crashed*
   # (orchctl recover → resume). Returns 0 when the record must be kept.
@@ -885,8 +893,11 @@ cmd_gc() {
     local line rest detail
     line=$(cat "$1" 2>/dev/null) || return 1
     [[ "${line%%:*}" == "TERMINATED" ]] || return 1
+    # Same parse as worker_state_read (worker-state.sh): the line is
+    # STATE:TIMESTAMP:detail with a fixed 20-char ISO timestamp. Keep the
+    # two in step if that format ever changes.
     rest="${line#*:}"
-    detail="${rest:21}"   # skip the fixed 20-char ISO timestamp + ':'
+    detail="${rest:21}"
     [[ "$detail" == cancelled:SUSPEND* || "$detail" == crashed* ]]
   }
 
@@ -950,10 +961,8 @@ cmd_gc() {
       # Scan state files: non-TERMINATED → check liveness, reap if stale
       for state_file in "$session_dir"worker-*.state; do
         [[ -f "$state_file" ]] || continue
-        local sf_name sf_issue sf_state
-        sf_name=$(basename "$state_file")
-        sf_issue="${sf_name#worker-}"
-        sf_issue="${sf_issue%.state}"
+        local sf_issue sf_state
+        sf_issue=$(_gc_state_issue "$state_file")
         sf_state="UNKNOWN"
         local sf_line
         sf_line=$(cat "$state_file")
@@ -1261,9 +1270,7 @@ cmd_gc() {
       for kept_sf in "$session_dir"worker-*.state; do
         [[ -f "$kept_sf" ]] || continue
         _gc_record_resumable "$kept_sf" || continue
-        kept_issue=$(basename "$kept_sf")
-        kept_issue="${kept_issue#worker-}"
-        kept_issue="${kept_issue%.state}"
+        kept_issue=$(_gc_state_issue "$kept_sf")
         _gc_record_releasable "$session_dir" "$kept_issue" && continue
         echo "${session_dir}:${kept_issue}" >> "$active_issues_file"
       done
@@ -1296,9 +1303,7 @@ cmd_gc() {
         local marker_held=0 held_sf held_issue
         for held_sf in "$session_dir"worker-*.state; do
           [[ -f "$held_sf" ]] || continue
-          held_issue=$(basename "$held_sf")
-          held_issue="${held_issue#worker-}"
-          held_issue="${held_issue%.state}"
+          held_issue=$(_gc_state_issue "$held_sf")
           if [[ "$dry_run" -eq 0 ]] || \
             grep -qxF "${session_dir}:${held_issue}" "$active_issues_file"; then
             marker_held=1
