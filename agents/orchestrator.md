@@ -62,7 +62,7 @@ For each issue, check content with `gh issue view` and verify: requirement clari
 
 Ending your final turn terminates the orchestration: the session transitions to `done`, and whether a background-task completion re-invokes a `done` session is unverified — live Workers would be orphaned.
 
-- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
+- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled). A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal until you have resumed it and it reaches a final state (see Suspend).
 - Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
 - **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
@@ -101,12 +101,14 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 
 ### Queuing
 
+Termination applies to every run, however many issues you have: you are done only when the queue **and the Suspended Issues List** are both empty and all Workers are terminal (see Completion).
+
 When issues exceed `CEKERNEL_MAX_ORCH_CHILDREN`:
 
 1. Sort queued issues by priority (lower nice first; FIFO within equal nice)
 2. Spawn the first MAX issues, then watch them all with one `watch.sh <issues...>`
 3. On each completion notification: clean up that Worker (skip cleanup for a suspended Worker — see Suspend), then backfill the slot (see Auto-Resume)
-4. Repeat until the queue **and the Suspended Issues List** are both empty and all Workers are terminal
+4. Repeat until the termination condition above holds
 
 This keeps active Workers at the limit; a fast Worker's slot is backfilled when its `watch.sh` call returns (within one chunk).
 
@@ -281,4 +283,4 @@ source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <i
 
 ## Completion
 
-Only after ALL issues are terminal: output the final summary and end your turn. The session transitions to `done` — no manual lifecycle cleanup is needed. `orchctl` reads your state via the spawn-time session ID (a finished Orchestrator no longer counts against concurrency) and reaps the lingering session later with `orchctl gc`.
+Only after ALL issues are terminal **and your Suspended Issues List is empty**: output the final summary and end your turn. A suspended issue reports `cancelled` but is not finished — resume it first (Auto-Resume). The session transitions to `done` — no manual lifecycle cleanup is needed. `orchctl` reads your state via the spawn-time session ID (a finished Orchestrator no longer counts against concurrency) and reaps the lingering session later with `orchctl gc`.
