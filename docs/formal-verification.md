@@ -133,7 +133,7 @@ the liveness properties hold on the larger set.
 | Action | Script / protocol |
 |---|---|
 | `Suspend` | `orchctl suspend` (`cmd_suspend`): writes `SUSPEND` to the signal file in READY / RUNNING / WAITING |
-| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L41-53) |
+| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L41-54) |
 | `WorkerFinish` | `notify-complete.sh merged`. No signal check, so a late SUSPEND stays in the signal file until cleanup |
 | `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (L92-96, exit 2), then `issue_lock_acquire` for fresh and `--resume` alike (L98-106, the #700 handover). Without the lock, `issue_lock_update_pid` (L395) fails and `trap ERR` rolls back |
 | `Resume` guard | `orchestrator.md` Auto-Resume: the queue first, the Suspended Issues List only when the queue is empty |
