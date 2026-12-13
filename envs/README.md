@@ -42,8 +42,8 @@ Auto-generated or derived. Not intended for user configuration.
 | `CEKERNEL_SESSION_ID` | Auto-generated (`{repo}-{hex8}`) | `session-id.sh` -> all scripts | Session namespace for IPC |
 | `CEKERNEL_IPC_DIR` | `~/.local/var/cekernel/ipc/${SESSION_ID}` | `session-id.sh` -> all scripts | IPC directory path |
 | `CEKERNEL_ACTIVE_BACKEND` | Derived from `CEKERNEL_BACKEND` | `backend-adapter.sh` (internal) | Resolved backend name |
-| `CEKERNEL_TERM_GRACE_PERIOD` | `120` | `orchestrator.md` | Grace period (seconds) after TERM before force-kill |
-| `CEKERNEL_MIN_RUNTIME` | `300` | `orchestrator.md` | Minimum runtime (seconds) before Worker can be suspended |
+| `CEKERNEL_TERM_GRACE_PERIOD` | `120` | `orchestrator.md` | Grace period (seconds) after TERM on timeout before checking whether the Worker stopped |
+| `CEKERNEL_MIN_RUNTIME` | `300` | — | **Deprecated** (ADR-0023): read by nothing since automatic preemption was retired; removal is left to the next major version |
 
 ## Meta Variable
 

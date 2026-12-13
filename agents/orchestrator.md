@@ -62,7 +62,7 @@ For each issue, check content with `gh issue view` and verify: requirement clari
 
 Ending your final turn terminates the orchestration: the session transitions to `done`, and whether a background-task completion re-invokes a `done` session is unverified — live Workers would be orphaned.
 
-- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled).
+- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled). A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal while it is on your Suspended Issues List (see Suspend, and Error Handling for when it leaves the list without a resume).
 - Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
 - **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
@@ -79,7 +79,7 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 #   merged    → legacy Worker flow: cleanup-worktree.sh 4 directly, no Reviewer
 #   failed    → Error Handling (below)
 #   blocked / error / timeout → Error Handling (below)
-#   cancelled → detail "SUSPEND signal received": Suspended Issues List (Preemption below)
+#   cancelled → detail "SUSPEND signal received": Suspended Issues List (Suspend below)
 #               detail "TERM signal received": Error Handling (below)
 #   watching  → Worker still running, re-invoke: watch.sh 4 (#630)
 ```
@@ -90,8 +90,7 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 |---|---|---|
 | `CEKERNEL_MAX_ORCH_CHILDREN` | 5 | Max concurrent workers (reviewer subagents are not counted); `spawn.sh` exits 2 at the limit |
 | `CEKERNEL_WORKER_TIMEOUT` | 3600 | Worker timeout in seconds (`watch.sh` returns `timeout`) |
-| `CEKERNEL_TERM_GRACE_PERIOD` | 120 | Seconds to wait after a signal (TERM on timeout, SUSPEND on preemption) before checking whether the Worker stopped |
-| `CEKERNEL_MIN_RUNTIME` | 300 | Minimum Worker runtime (seconds) before suspension allowed |
+| `CEKERNEL_TERM_GRACE_PERIOD` | 120 | Seconds to wait after TERM on timeout before checking whether the Worker stopped |
 | `CEKERNEL_AUTO_MERGE` | false | `true`: Orchestrator merges after Reviewer approval; `false`: human merges |
 | `CEKERNEL_REVIEW_MAX_RETRIES` | 2 | Max reject → re-implement cycles before escalation |
 | `CEKERNEL_KEEP_WORKTREE` | false | `true`: cleanup preserves worktree and local branch (Worker still killed, IPC removed) |
@@ -102,60 +101,40 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 
 ### Queuing
 
+Termination applies to every run, however many issues you have: you are done only when the queue **and the Suspended Issues List** are both empty and all Workers are terminal (see Completion).
+
 When issues exceed `CEKERNEL_MAX_ORCH_CHILDREN`:
 
 1. Sort queued issues by priority (lower nice first; FIFO within equal nice)
 2. Spawn the first MAX issues, then watch them all with one `watch.sh <issues...>`
-3. On each completion notification: clean up that Worker (skip cleanup if SUSPENDED), then backfill the slot — Suspended Issues List first, then queue (see Auto-Resume)
-4. Repeat until the queue is empty and all Workers are terminal
+3. On each completion notification: clean up that Worker (skip cleanup for a suspended Worker — see Suspend), then backfill the slot (see Auto-Resume)
+4. Repeat until the termination condition above holds
 
 This keeps active Workers at the limit; a fast Worker's slot is backfilled when its `watch.sh` call returns (within one chunk).
 
-### Preemption
+You never suspend a Worker yourself, and new issues never arrive while you run: priority orders your own queue only. A more urgent issue is started by the human as a new `/orchestrate`, which gets its own slots (ADR-0023).
 
-When a high-priority issue arrives and all slots are full, suspend the lowest-priority Worker. All rules must hold, else queue normally:
+### Suspend
 
-1. All slots full
-2. Incoming nice **strictly lower** than the highest nice among running Workers
-3. Victim in RUNNING or WAITING state
-4. Victim uptime ≥ `CEKERNEL_MIN_RUNTIME` (from `process-status.sh`)
-5. At most one preemption per scheduling cycle
+A human may suspend one of your Workers (`orchctl suspend <issue>`) to give its slot to your queued issues. The Worker stops at its next phase boundary and reports `cancelled` / `"SUSPEND signal received"`. Then:
 
-```bash
-process-status.sh                        # victim = highest nice; ties → longest uptime
-send-signal.sh <victim-issue> SUSPEND
-sleep ${CEKERNEL_TERM_GRACE_PERIOD:-120}
-health-check.sh <victim-issue>           # still alive? → stop it, keep its worktree (below)
-spawn-worker.sh --priority <priority> <issue>    # spawn into freed slot, then watch.sh
-```
+- Do NOT `cleanup-worktree.sh` it — its worktree (and checkpoint) is needed for resume.
+- Add the issue to your **Suspended Issues List** (working memory) and backfill the slot (Auto-Resume).
 
-Do NOT `cleanup-worktree.sh` a successfully suspended Worker — its worktree is needed for resume. Its completion notification (`cancelled` / `"SUSPEND signal received"`) means: add the issue to your **Suspended Issues List** (working memory).
-
-**Victim did not suspend within the grace period** (still alive): a Worker only checks signals at phase boundaries, and an implement phase often outlasts the grace period. Do **not** send TERM or use `--force` — that would discard the victim's worktree and silently drop the issue (#704). Instead:
-
-1. Re-check first: if the victim is no longer listed by `process-status.sh`, it reached a terminal state in the meantime (e.g. `cancelled` by the SUSPEND, or `ci-passed`). Handle its `watch.sh` result as usual instead of stopping it.
-2. Stop it while keeping its worktree:
-
-   ```bash
-   CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh <victim-issue>   # stops the session, frees the slot, keeps worktree + branch
-   ```
-
-   If it exits 1 saying the session is still running after the stop, do not spawn into the slot — escalate as in Error Handling (Session could not be stopped).
-3. **Stop watching the victim.** Cleanup removed its state and handle files, so a `watch.sh` on it never reaches a terminal result and would eventually report `timeout` — whose handling deletes the worktree. Drop it from your `watch.sh` calls and ignore any result for it until you resume it; watch it again after `spawn-worker.sh --resume`.
-4. Add the victim to the **Suspended Issues List**. It has no checkpoint: the resumed Worker detects the work left in its worktree (commits, uncommitted changes, an open PR) and continues from it (worker.md, interrupted resume).
+If your queue is already empty, the suspended issue is resumed into the slot it freed. That amounts to a restart at the next phase boundary with a fresh context — expected, not an error.
 
 ### Auto-Resume
 
 When a slot frees, fill it in this order:
 
-1. SUSPENDED issue with the lowest nice value
-2. Queued issue with the lowest nice value
+1. Queued issue with the lowest nice value — **regardless of the nice value of suspended issues**: a human suspended them to let the queue go first
+2. Only when the queue is empty: suspended issue with the lowest nice value
 
-SUSPENDED beats queued at equal nice — it has already made progress. Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), then `watch.sh` as usual.
+Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), remove the issue from the Suspended Issues List, then `watch.sh` as usual. If it is suspended again, add it back. If the resume fails, see Error Handling (Resume of a suspended issue fails).
 
 ### process-status.sh Usage Policy
 
-On-demand only: preemption decisions, diagnosing an unresponsive Worker, explicit user inquiry. NEVER in a polling loop while waiting for `watch.sh`.
+On-demand only: diagnosing an unresponsive Worker, explicit user inquiry. NEVER in a polling loop while waiting for `watch.sh`.
 
 ## Merge-Dependent Scheduling
 
@@ -298,10 +277,14 @@ source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <i
 - **Cancelled by TERM** (`cancelled` / `"TERM signal received"`, or a timeout whose Worker was dead after the TERM): the Worker committed its progress and exited. Do not resume it automatically — escalate to a human (desktop notification + issue comment naming the issue and worktree) and keep the worktree. If the Worker recorded `cancelled`, `notify-complete.sh` released the lock; otherwise (it exited without notifying) the lock is still held by a dead holder — leave it for the human, and a later spawn reclaims it as stale.
 - **Session could not be stopped** (`watch.sh` returns `error` whose detail says the blocked session could not be stopped, or `cleanup-worktree.sh` exits 1 saying the session is still running): the Worker may still run, so its slot stays held. Do **not** retry cleanup or delete state files. Escalate to a human the same way as Reviewer escalation (desktop notification + issue comment naming the issue and worktree); keep the worktree and lock.
 - **Preserved worktree** (`spawn-worker.sh` exits 3): the issue already has a worktree holding work (commits, a checkpoint or uncommitted changes), typically left by a suspended or escalated Worker (#706). Do **not** retry — it will never succeed. Resume it with the command the error prints if it is on your Suspended Issues List; otherwise escalate to a human (desktop notification + issue comment naming the issue and worktree).
+- **Resume of a suspended issue fails** (`spawn-worker.sh --resume` exits non-zero):
+  - Exit 2 with `max children ... reached` on stderr: your slots are full (e.g. a slot still held after *Session could not be stopped*). Not a failure — keep the issue on the list and resume it when a slot frees; this does not count as a retry. If none of your Workers is running, no slot will free (only held slots remain): treat it as exit 1 below.
+  - Exit 2 with `already being processed by another process` (another live process holds the issue lock): retry once — when the next slot frees, or right away if no other Worker is running.
+  - Exit 1 (e.g. the worktree is gone — a human may have given the issue up with `cleanup-worktree.sh`), or the retry above fails too: remove the issue from the Suspended Issues List and escalate to a human (desktop notification + issue comment naming the issue, its worktree and the error). An escalated issue counts as resolved for the termination condition.
 - **Zombie / hang diagnosis**: `health-check.sh [issue]`; lifecycle logs live in `${CEKERNEL_IPC_DIR}/logs/` (`watch-logs.sh [issue]`) — a long-silent log suggests a hang
 - **CI failure**: the Worker retries up to `CEKERNEL_CI_MAX_RETRIES`, then reports `failed` — escalate to human
 - **Reviewer failure** (API outage, Agent tool error, `failed`, unrecognized line, or SECURITY WARNING in subagent result): treat as escalation (above)
 
 ## Completion
 
-Only after ALL issues are terminal: output the final summary and end your turn. The session transitions to `done` — no manual lifecycle cleanup is needed. `orchctl` reads your state via the spawn-time session ID (a finished Orchestrator no longer counts against concurrency) and reaps the lingering session later with `orchctl gc`.
+Only after ALL issues are terminal **and your Suspended Issues List is empty**: output the final summary and end your turn. A suspended issue reports `cancelled` but is not finished — resume it first (Auto-Resume). The session transitions to `done` — no manual lifecycle cleanup is needed. `orchctl` reads your state via the spawn-time session ID (a finished Orchestrator no longer counts against concurrency) and reaps the lingering session later with `orchctl gc`.
