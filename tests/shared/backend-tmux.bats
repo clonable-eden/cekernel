@@ -194,6 +194,19 @@ enqueue_spawn_capture() {
   fi
 }
 
+@test "spawn fails before calling claude when its stderr temp file cannot be created (#753)" {
+  # The tmux backend calls bg_session_spawn under `|| return 1`, where
+  # set -e is off: a failed mktemp must stop the spawn on the spot, not
+  # surface as a claude --bg failure.
+  TMPDIR="${BATS_TEST_TMPDIR}/no-such-dir" run backend_spawn_worker 400 worker "$WORKTREE" "test prompt" worker
+  assert_eq "spawn fails" "1" "$status"
+  assert_not_exists "claude --bg never called" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+  if [[ "$output" == *"claude --bg spawn failed"* ]]; then
+    echo "FAIL: a temp-file failure was blamed on claude --bg: $output" >&2
+    return 1
+  fi
+}
+
 # ── handle accessor ──
 
 @test "backend_get_handle returns the opaque session token" {
