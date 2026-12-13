@@ -641,13 +641,13 @@ start_busy_watch() {
   return 1
 }
 
-# Succeeds when none of the given PIDs is a live (non-zombie) process.
-all_gone() {
+# Prints the given PIDs that are still live (non-zombie) processes.
+live_pids() {
   local pid st
   for pid in "$@"; do
     st=$(ps -o stat= -p "$pid" 2>/dev/null || true)
     st="${st// /}"
-    [[ -z "$st" || "$st" == Z* ]] || return 1
+    [[ -z "$st" || "$st" == Z* ]] || echo "$pid"
   done
 }
 
@@ -688,7 +688,7 @@ all_gone() {
   assert_eq "watch exits 143" "143" "$rc"
   assert_eq "no result printed" "" "$(cat "${BATS_TEST_TMPDIR}/out")"
   sleep 1
-  all_gone $CHILD_PIDS
+  assert_eq "no watcher left" "" "$(live_pids $CHILD_PIDS)"
   assert_eq "result dir removed" "" "$(ls -A "$TMPDIR")"
 }
 
@@ -697,7 +697,7 @@ all_gone() {
   kill -KILL "$WATCH_PID"
   # Do not reap the parent yet: a dead parent may linger as a zombie.
   sleep 3
-  all_gone $CHILD_PIDS
+  assert_eq "no watcher left" "" "$(live_pids $CHILD_PIDS)"
   assert_eq "no result file written" "" "$(ls -A "$TMPDIR"/*/ 2>/dev/null)"
   wait "$WATCH_PID" || true
 }
@@ -705,14 +705,20 @@ all_gone() {
 @test "an orphaned watcher does not write TERMINATED after an in-flight status call returns" {
   worker_state_write 764 RUNNING "phase1:implement"
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-764.worker"
-  # Every agents query takes 3s and reports the session gone, which
-  # would normally be recorded as TERMINATED:crashed.
-  mock_bin claude 'if [[ "${1:-}" == agents ]]; then sleep 3; echo "[]"; fi'
+  # Every agents query marks its start, takes 3s, and reports the
+  # session gone, which would normally be recorded as TERMINATED:crashed.
+  local started="${BATS_TEST_TMPDIR}/agents-started"
+  mock_bin claude "if [[ \"\${1:-}\" == agents ]]; then touch '${started}'; sleep 3; echo '[]'; fi"
   export CEKERNEL_WORKER_TIMEOUT=600 CEKERNEL_STATE_POLL_INTERVAL=1
   bash "$WATCH_SCRIPT" --chunk 60 764 > /dev/null 2>&1 &
   local watch_pid=$!
-  # The first backend check starts at ~1s and is in flight until ~4s.
-  sleep 2
+  # Kill the parent only once the status call is in flight.
+  local i
+  for i in $(seq 1 50); do
+    [[ -f "$started" ]] && break
+    sleep 0.1
+  done
+  assert_file_exists "the status call started" "$started"
   kill -KILL "$watch_pid"
   sleep 4
   assert_match "state is still RUNNING" "^RUNNING:" \
