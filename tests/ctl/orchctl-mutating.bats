@@ -268,6 +268,8 @@ assert_resume_accepted() {
   mkdir -p "$other"
   echo "$SUSPENDED_LINE" > "${other}/worker-10.state"
   echo "$SESSION_TOKEN" > "${other}/orchestrator.claude-session-id"
+  # the other session's orchestrator is alive (#737: one dead, one live)
+  mock_claude_enqueue_agents     "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
 
   run bash "$ORCHCTL" resume 10
   assert_eq "ambiguous: exit 1" "1" "$status"
@@ -1546,6 +1548,33 @@ run_gc_in() {
   assert_file_exists "marker still present" "${IPC}/orchestrator.reaped"
   assert_match "reports the record" "would remove orphan IPC file: .*worker-10.state" "$output"
   assert_match "reports the marker" "would remove reaped marker: .*orchestrator.reaped" "$output"
+}
+
+@test "gc --dry-run reports records the same run would release right after reaping their orchestrator" {
+  # The real run writes orchestrator.reaped in step 3 and releases in
+  # step 4; --dry-run writes nothing, yet must report the same outcome.
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "$GC_ROOT"
+
+  run_gc_in "$GC_REPO" --dry-run
+  assert_eq "record still present" "$GC_SUSPENDED_LINE" "$(worker_state 10)"
+  assert_not_exists "no marker written" "${IPC}/orchestrator.reaped"
+  assert_match "reports the record" "would remove orphan IPC file: .*worker-10.state" "$output"
+  assert_match "reports the log" "would remove orphan log: .*worker-10.log" "$output"
+  assert_match "reports the marker" "would remove reaped marker: .*orchestrator.reaped" "$output"
+}
+
+@test "gc --dry-run reports nothing to release when the same run would keep the record" {
+  mock_claude
+  make_gc_repo
+  make_dead_orch_session "$IPC" 10 "$GC_SUSPENDED_LINE" "/another/repo"
+
+  run_gc_in "$GC_REPO" --dry-run
+  if [[ "$output" == *"worker-10.state"* ]]; then
+    echo "FAIL: a kept record was reported for removal" >&2
+    return 1
+  fi
 }
 
 @test "gc sweep reclaims a kept record, its marker, and the session dir with the worktree" {
