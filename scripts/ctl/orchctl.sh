@@ -1098,9 +1098,12 @@ cmd_gc() {
 
       # claude-session-id (prefix-less) is the pre-v2 legacy name of
       # orchestrator.claude-session-id — sweep it with the rest (#678).
+      # orchestrator.settings.json is the merged --settings file written
+      # by spawn-orchestrator.sh (#702, #729); leaving it blocks rmdir (#742).
       for meta_file in "$orch_sid_file" "$orch_legacy_pid_file" \
         "${session_dir}orchestrator.spawned" "${session_dir}repo" \
-        "${session_dir}claude-session-id" "${session_dir}env.sh"; do
+        "${session_dir}claude-session-id" "${session_dir}env.sh" \
+        "${session_dir}orchestrator.settings.json"; do
         if [[ -f "$meta_file" ]]; then
           if [[ "$dry_run" -eq 1 ]]; then
             echo "[dry-run] would remove stale metadata: $meta_file" >&2
