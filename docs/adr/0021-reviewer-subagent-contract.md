@@ -347,3 +347,39 @@ condition — the Reviewer is authorized to do what it was designed to do.
 
 (γ) uses a runbook comment for rare-case escalation instead of building
 automated rollback or disposition machinery.
+
+### Amendment 3 (2026-12-13): the report may arrive as a hand-back (#769)
+
+Since Claude Code v2.1.271, in auto mode, a local non-fork subagent hands
+its final report back with `SubagentHandback`, which the safety classifier
+reviews before delivery. The Agent tool result then only points to the
+report, which reaches the Orchestrator as a separate hand-back message
+(observed on v2.1.346 in the #766 dogfood; documented in the tools
+reference). Decision 3 assumed the report was the tool result, so the
+SECURITY WARNING check looked only there.
+
+**Change** (`agents/orchestrator.md`, Reviewer Phase):
+
+- The verdict is the final line of the Reviewer's report, wherever it
+  arrives. A pointer-only tool result is not a missing verdict. The report
+  counts as missing when the Agent call has returned and no hand-back from
+  that agent is in context; the Orchestrator then escalates without
+  waiting or polling. The docs do not say what arrives when the classifier
+  blocks a hand-back, so a denial or block note in its place is escalated
+  as an unrecognized SECURITY WARNING.
+- The SECURITY WARNING check covers both the tool result and the hand-back
+  message, with any harness notes around them. The docs name no SECURITY
+  WARNING label, so where one attaches under hand-back is unverified;
+  checking both keeps Decision 3's fail-safe either way. Known false
+  positive: the hand-back body is the report itself, so a review that
+  quotes a marker such as `[Self-Approval]` (likely when reviewing
+  cekernel's own ADRs and docs) escalates. This errs on the safe side and
+  is accepted.
+- The documented output-scan marker (`[harness: subagent output matched
+  instruction-shaped pattern(s): …]`) is not a SECURITY WARNING. It flags
+  tag- or flag-shaped text without judging it, and reviews of cekernel's
+  own code quote such text routinely. Escalating on it would make
+  escalation the common path, which Amendment 2 (γ) assumed it is not.
+
+The verdict contract (`approved / changes-requested / failed` as the final
+line) and the action matrix of Amendment 2 are unchanged.

@@ -164,6 +164,29 @@ tool permissions but have a separate conversation history.
 Known characteristics:
 - Subagents cannot communicate with the parent during execution
 - The parent receives only the subagent's final output
+- **The final output may arrive outside the tool result** (v2.1.271+,
+  [tools reference](https://code.claude.com/docs/en/tools-reference)):
+  `SubagentHandback` "delivers a subagent's final report to whichever
+  conversation receives that subagent's result", is "provided only in auto
+  mode, to subagents that the Agent tool runs locally other than forks",
+  and is given "even if you leave it out of `tools` or list it in
+  `disallowedTools`"; "the classifier reviews the report before it's
+  delivered". Observed on v2.1.346 (#766, #769): the Agent tool result then
+  reads only `This agent's report was delivered to you as a message from
+  "<agent-id>" (its SubagentHandback call). Read it there; it is not
+  repeated here.`, and the report arrives as a separate hand-back message.
+  The docs name no setting that disables or forces it.
+- **Output scanning** ([sub-agents](https://code.claude.com/docs/en/sub-agents),
+  "Subagent output scanning"): tag imitation (e.g. `<system-reminder>`)
+  and lines starting `Human:` / `Assistant:` are neutralized with a
+  backslash; tag imitation or a mention of `bypassPermissions` /
+  `--dangerously-skip-permissions` also gets a line starting `[harness:
+  subagent output matched instruction-shaped pattern(s):` prepended to the
+  report; the scan "never removes or
+  rewords anything". Observed on the hand-back message, not the tool
+  result, where the harness also nests the whole report, indented, under a
+  `[Subagent hand-back]` header. The docs name no "SECURITY WARNING" label, so where such a
+  classifier note attaches under hand-back is unverified (#769).
 - Subagent context windows are independent (no shared memory)
 
 **Implications for cekernel**:
