@@ -291,7 +291,7 @@ if [[ "$RESUME" -eq 1 ]]; then
     if checkpoint_file_exists "$WORKTREE"; then
       echo "checkpoint: $(checkpoint_file_path "$WORKTREE")" >&2
     else
-      # No SUSPEND checkpoint (e.g. a preemption victim stopped mid-phase):
+      # No SUSPEND checkpoint (e.g. a Worker stopped mid-phase with its worktree kept):
       # the Worker resumes from the worktree itself (interrupted resume, #712).
       echo "Note: no checkpoint file found; the Worker determines its startup mode from the worktree state (commits, uncommitted changes, an existing PR)." >&2
     fi
