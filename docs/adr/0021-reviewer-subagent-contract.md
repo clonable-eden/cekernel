@@ -347,3 +347,32 @@ condition — the Reviewer is authorized to do what it was designed to do.
 
 (γ) uses a runbook comment for rare-case escalation instead of building
 automated rollback or disposition machinery.
+
+### Amendment 3 (2026-12-13): the report may arrive as a hand-back (#769)
+
+Since Claude Code v2.1.271, in auto mode, a local non-fork subagent hands
+its final report back with `SubagentHandback`, which the safety classifier
+reviews before delivery. The Agent tool result then only points to the
+report, which reaches the Orchestrator as a separate hand-back message
+(observed on v2.1.346 in the #766 dogfood; documented in the tools
+reference). Decision 3 assumed the report was the tool result, so the
+SECURITY WARNING check looked only there.
+
+**Change** (`agents/orchestrator.md`, Reviewer Phase):
+
+- The verdict is the final line of the Reviewer's report, wherever it
+  arrives. A pointer-only tool result is not a missing verdict; the
+  escalation for "no recognizable verdict" applies only when no report
+  arrives.
+- The SECURITY WARNING check covers both the tool result and the hand-back
+  message, with any harness notes around them. The docs name no SECURITY
+  WARNING label, so where one attaches under hand-back is unverified;
+  checking both keeps Decision 3's fail-safe either way.
+- The documented output-scan marker (`[harness: subagent output matched
+  instruction-shaped pattern(s): …]`) is not a SECURITY WARNING. It flags
+  tag- or flag-shaped text without judging it, and reviews of cekernel's
+  own code quote such text routinely. Escalating on it would make
+  escalation the common path, which Amendment 2 (γ) assumed it is not.
+
+The verdict contract (`approved / changes-requested / failed` as the final
+line) and the action matrix of Amendment 2 are unchanged.
