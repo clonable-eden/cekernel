@@ -1,0 +1,322 @@
+# ADR-0025: Orchestrator Waits on Workers via Monitor-Driven `watch.sh`
+
+## Status
+
+Proposed
+
+## Context
+
+The Orchestrator waits on Workers with a **foreground** `watch.sh` call.
+The Bash tool kills a foreground command after 600s, so `watch.sh`
+self-limits each call to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (540s) and returns
+a `watching` sentinel; the Orchestrator re-invokes it (#630).
+
+This has two costs:
+- A Worker that runs for an hour costs about seven Orchestrator LLM turns
+  that carry no information (#675).
+- Waiting on several Workers in one call is slow. `watch.sh 4 5` returns
+  only when every listed issue has a result, so an early finisher waits up
+  to one chunk before its slot is backfilled.
+
+The Orchestrator runs with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
+delivered via `--settings` (#558, #702). Per the
+[env-vars docs](https://code.claude.com/docs/en/env-vars), the flag does
+several things. It removes `run_in_background` from the Bash and subagent
+tools. It also stops Claude Code from moving subagents, long MCP calls,
+and timed-out shell commands to the background automatically. Three
+guarantees rest on it:
+
+- **The sequential-Orchestrator assumption in
+  `docs/formal-verification.md`.** If it fails, Hypotheses A and H
+  (concurrent `spawn.sh` in one session) become reachable.
+- **The Reviewer subagent runs in the foreground (ADR-0021).** Without
+  the flag, subagents start in the background by default.
+- **No auto-detached wait.** That failure class is #558's.
+
+A first draft of this ADR removed the flag and used `run_in_background`.
+Review showed that this breaks all three guarantees, and that each would
+need its own replacement: a spawn lock, a Reviewer foreground mechanism,
+and handling for the background time limit. That draft was abandoned.
+
+The same docs say that **"MCP tasks and the Monitor tool still run in the
+background"** with the flag set. Probes on claude v2.1.346 (#675 issue
+comments) checked whether that is enough. Each probe used a `--bg`
+session in a foreign repo.
+
+| Probe | Result |
+|---|---|
+| A `--bg` session with the flag in `--settings` env (as `spawn-orchestrator.sh` does) | `run_in_background` absent; **Monitor available** |
+| Monitor on a script that prints one line after 90s, then the turn ends | The event **re-invoked the session** about 90s later |
+| `claude agents --json` while the session waits on the Monitor | `status: busy`, `state: working`. `claude_bg_verdict` reads this as `alive` |
+| (Earlier, without the flag) a background Bash task completing after a turn ended | Re-invoked the session, including after a ~10 minute wait |
+
+The issue proposed a separate detached supervisor process
+(`nohup` / launchd). That is unnecessary. `watch.sh` already polls the
+state file (ADR-0020) and the backend verdict (ADR-0018) until a
+terminal result. What was missing was a way to wake the Orchestrator
+when it prints that result. A Monitor provides one: each stdout line is
+an event.
+
+## Decision
+
+1. **Keep `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.** The three
+   guarantees above stay as they are. Nothing in `spawn.sh`, the
+   Reviewer contract, or the formal model changes.
+2. **The Orchestrator waits with one Monitor per Worker.**
+   - After spawning issue N, it starts a Monitor with
+     `timeout_ms: 1800000` and the command below, then ends its turn:
+
+     ```bash
+     source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh \
+       && watch.sh --chunk 1500 N 2>>"<CEKERNEL_IPC_DIR>/logs/watch-N.stderr"
+     ```
+
+   - The command needs `env.sh` like every Bash call
+     (`orchestrator.md` startup checklist). Without it, `watch.sh`
+     resolves a fresh session ID, finds no state file, and returns
+     `watching` forever without failing.
+     - `verify-env.sh` prints nothing on success, so it adds no event.
+     - On failure it exits 1 with no stdout.
+   - `watch.sh`'s stderr is redirected to a log file, so its progress
+     lines cannot become events. The docs say a Monitor feeds back
+     "each output line" without saying whether stderr counts.
+     `verify-env.sh`'s stderr is deliberately left unredirected: if
+     stderr does produce events, a failed environment check wakes the
+     Orchestrator, which is the wanted behavior.
+   - `--chunk` is a new `watch.sh` flag (item 5). It replaces an
+     environment-variable prefix, which an allow rule may not match.
+     The permission docs say an allow rule "matches past only certain
+     known-safe variables".
+   - The chunk (25 min) is meant to end before the Monitor deadline,
+     which the docs put at 30 minutes (unverified for `--bg`, see
+     *Platform Constraints*). It is not a guarantee. `watch.sh` counts sleep time
+     only, and slow `claude agents` calls stretch a chunk in wall-clock
+     time.
+   - **Waking:**
+     - On a result line, the Orchestrator acts on the result.
+     - On `watching`, it starts a new Monitor for that issue.
+     - On a monitor-expiry notice, or on the Monitor ending without a
+       result line, it first runs `verify-env.sh` in the foreground and
+       stops on failure, as today. Otherwise it starts a new Monitor.
+     - **Re-arming is capped.** After two consecutive endings without a
+       result line for the same issue, the Orchestrator runs one
+       foreground `watch.sh N` (the item 6 fallback) and acts on its
+       output and exit code. This covers a failure that would repeat on
+       every re-arm, such as `set -e` aborting, a denied permission, a
+       failed redirect, or a SIGKILL. The foreground run surfaces its
+       stderr, so the cause becomes visible instead of looping
+       silently.
+3. **One Monitor per Worker, not one per batch.** Each Worker's result
+   wakes the Orchestrator on its own, so a slot is backfilled as soon as
+   its Worker finishes.
+4. **Only `watch.sh` runs under a Monitor.** Every other script and the
+   Reviewer stay foreground; the flag enforces this for Bash and
+   subagents.
+   - What newly runs concurrently is a set of per-issue watches alongside
+     the Orchestrator's foreground calls.
+   - The Orchestrator acts on issue N only after N's watch has stopped,
+     so a watch and a foreground action never target the same issue.
+     "Stopped" has to include the case where the Monitor deadline kills
+     the watch. `watch.sh` runs one child per issue (`watch_one &`). The
+     docs say neither which signal the deadline sends nor whether it
+     kills the process group. Item 5 therefore makes each child stop
+     when its parent is gone, whatever the signal.
+     - One gap remains. A command substitution already running inside a
+       child (`backend_worker_status`, `backend_stop_confirm`) can
+       finish after the parent dies. Each is a single bounded call.
+       - Under TERM, the trap stops the child, so the late return never
+         reaches a write.
+       - Under SIGKILL, the child is still running. The liveness check
+         therefore also runs right after each external call and right
+         before each `worker_state_write`, so an orphaned child cannot
+         overwrite a `TERMINATED` record. No trap runs, so `RESULT_DIR`
+         is left behind.
+   - Each watch writes only its own issue's files:
+     - the state file (`TERMINATED` for `crashed` / `blocked`)
+     - its `logs/worker-N.log` lines
+     - `claude stop` of its own session via `backend_stop_confirm`
+   - The count of active Workers that `spawn.sh` reads can only decrease
+     while a watch runs. A stale read can only overcount, so the slot
+     guard never admits more Workers than the limit.
+   - `spawn.sh` itself still never runs concurrently, so Hypotheses A
+     and H stay unreachable.
+5. **`watch.sh` gets three small changes, all under TDD.**
+   - A `--chunk <seconds>` flag that overrides
+     `CEKERNEL_WATCH_CHUNK_TIMEOUT` for one call. A value that is not a
+     positive integer is a usage error (exit 1).
+   - A parent-liveness check at the top of each `watch_one` loop
+     iteration, after each external call, and before each state write.
+     - It compares `kill -0` against the parent PID, saved before the
+       fork.
+     - A child whose parent is gone exits without writing anything.
+     - This works for any signal, SIGKILL included.
+   - A TERM/INT/HUP trap. It stops the children, removes `RESULT_DIR`,
+     and exits 143. Without the `exit`, the interrupted `wait` would
+     fall through and print partial results.
+
+   The state-file protocol, the verdict handling, and the result format
+   do not change.
+6. **`agents/orchestrator.md` gains `Monitor` in `tools`** and a
+   procedure for waiting with it. The foreground chunk procedure stays
+   as the fallback. It applies wherever Monitor is unavailable: the tool
+   missing from the session, or bare mode, which is unverified.
+7. **Rollout.**
+   - **Phase 1** (items 1–6) merges only after dogfooding a real
+     Orchestrator in a foreign repo via `--plugin-dir`, covering the
+     unverified points below.
+   - The same PR updates `docs/claude-code-constraints.md` (Background
+     Tasks) and `orchestrator.md` (Turn Lifetime), so docs and code
+     agree.
+   - **Phase 2** decides from real runs whether the foreground
+     procedure can leave the default path.
+
+### UNIX Philosophy Alignment
+
+> Rule of Parsimony: "Write a big program only when it is clear by demonstration that nothing else will do."
+
+No new process, state file, or lock. `watch.sh` is reused as the event
+source. Its only changes are a flag, a liveness check, and a cleanup
+trap (item 5). The
+rest is Orchestrator configuration and instructions.
+
+> Rule of Economy: "Programmer time is expensive; conserve it in preference to machine time."
+
+Here the expensive resource is LLM turns. A one-hour Worker goes from
+about seven Orchestrator turns spent only on waiting to two or three.
+
+> Rule of Composition: "Design programs to be connected with other programs."
+
+`watch.sh` already emits one JSON line per result. The Monitor treats
+each stdout line as an event, so the two connect with no adapter.
+
+> Rule of Repair: "When you must fail, fail noisily and as soon as possible."
+
+The flag, which turns the known stall classes into foreground behavior,
+stays in place. If the Monitor deadline and its expiry notice behave as
+documented (Phase 1 checks both), every wait has a bounded end with a
+notice. The re-arm cap (item 2) turns a failure that repeats on every
+re-arm into a visible foreground run.
+
+### Platform Constraints
+
+Observed on v2.1.346:
+
+- **A Monitor event re-invokes a `--bg` session whose turn has ended.**
+  This holds with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` set.
+- **The session is `busy/working` while it waits** (verdict `alive`), so
+  `orchctl` and the scheduler do not mistake a waiting Orchestrator for
+  a finished one.
+- **Monitor stays available with the flag set.** This rests on the
+  env-vars docs and on probe 3 in #675, which is the primary evidence if
+  the docs' wording changes.
+
+The Background Tasks section of `docs/claude-code-constraints.md` marks
+these Evolving. They must be re-checked when the CLI changes how
+Monitor or `--bg` sessions work.
+
+Not yet verified (Phase 1 dogfood items):
+
+- **the Monitor deadline in a `--bg` session**
+  - The [tools reference](https://code.claude.com/docs/en/tools-reference)
+    gives "at most 30 minutes, and at most 10 minutes in a
+    non-interactive run given a single prompt with `-p`" without saying
+    which applies to `--bg`. Probe 3 ran only 90 seconds.
+  - Phase 1 checks that `timeout_ms: 1800000` is accepted and that a
+    Monitor running past 10 minutes is not killed.
+  - If `--bg` turns out to be capped at 10 minutes, the chunk drops below
+    600s (for example 540, today's foreground value). Wakes per hour
+    then match today's, and only the backfill gain remains.
+
+- the item 2 command running without a permission prompt, in both local
+  and plugin mode
+- a `verify-env.sh` failure inside the Monitor waking the Orchestrator
+- whether stderr lines become events (item 2 redirects them either way)
+- which signal the deadline sends and whether it reaches the process
+  group. Item 5's liveness check covers any signal, except for a single
+  in-flight call.
+- several Monitors delivering events close together
+- an event arriving mid-turn, for example while the Reviewer subagent
+  runs
+- the monitor-expiry notice re-invoking the session
+- behavior across a daemon restart
+- Monitor availability in plugin mode (`--plugin-dir`) through the
+  agent's `tools` list
+- a real Orchestrator model ending its turn rather than polling
+
+## Alternatives Considered
+
+### Alternative: Remove the flag and use `run_in_background`
+
+This was the first draft of this ADR. A background Bash task does
+re-invoke the session after it completes. But removing the flag:
+
+- makes subagents (the Reviewer) background by default, breaking
+  ADR-0021's blocking contract;
+- lets a timed-out foreground `spawn.sh` be auto-detached, which
+  reopens Hypotheses A and H. A spawn lock would have to cover the
+  rollback path too;
+- exposes the wait to the unattended-session background time limit,
+  where `watch.sh` is killed without printing a result.
+
+Each of these needs its own replacement. Rejected: it costs three new
+guarantees to save one or two wakes per one-hour Worker compared with this decision.
+
+### Alternative: Detached supervisor process + terminal state file (as proposed in #675)
+
+This duplicates `watch.sh` and still needs a way to wake the
+Orchestrator. It adds a process with its own lifecycle (orphaning,
+cleanup, macOS/Linux differences). Rejected under the Rule of Parsimony.
+
+### Alternative: One Monitor for all Workers
+
+A single `watch.sh 4 5` keeps the "all issues return together"
+semantics and so keeps the backfill latency. Per-Worker Monitors cost
+one background task each, bounded by `CEKERNEL_MAX_ORCH_CHILDREN`. Rejected.
+
+### Alternative: Keep the foreground chunk loop only
+
+Zero risk, but it keeps the cost that #675 is about. It remains as the
+fallback (item 6) rather than the default.
+
+## Consequences
+
+### Positive
+
+- Wakes per one-hour Worker drop from about seven to two or three.
+- Slots are backfilled as soon as a Worker finishes.
+- Every guarantee that rests on the flag (sequential spawns, foreground
+  Reviewer, no auto-detach) is kept unchanged.
+- The state-file protocol (ADR-0020) and the backend verdict (ADR-0018)
+  are unchanged. `watch.sh` keeps its result format, and gains only a
+  flag and a cleanup trap.
+
+### Negative
+
+- **A lost event delays the Orchestrator by up to 30 minutes.**
+  - If a Monitor event is dropped, the Orchestrator learns of the result
+    only at the monitor's expiry notice. It then re-checks the issue by
+    starting a new watch, which returns the terminal result at once.
+  - If the expiry notice is also lost (for example, on a daemon
+    restart), the wait is unbounded. How `claude agents` shows such a
+    session was not observed.
+  - Phase 2 decides from real runs whether an external watchdog is
+    needed. It could be built on the cron/at scheduler from ADR-0016
+    Phase 3.
+- **Dependence on Evolving platform behavior.** Monitor re-invocation is
+  an observation of v2.1.346, not a documented contract. The fallback in
+  item 6 limits the cost of a change.
+- **Concurrency inside one Orchestrator session becomes possible.** It is
+  confined to per-issue watches (item 4). Any future script the
+  Orchestrator runs under a Monitor must be checked against the same
+  argument. The sequential-Orchestrator row of
+  `docs/formal-verification.md` and the matching assumption comment in
+  `spec/tla/WorkerLifecycle.tla` are updated to say that only `watch.sh`
+  may run concurrently.
+
+### Trade-offs
+
+This gives up some of the possible saving: one wake per Worker would
+need the flag removed. In return it keeps every guarantee the flag
+provides. A wake every 25 minutes is cheap. A replacement for each
+guarantee would not be: a spawn lock with stale reclaim, a Reviewer
+foreground mechanism, and handling for silent kills at the time limit.
