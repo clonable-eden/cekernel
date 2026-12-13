@@ -264,8 +264,9 @@ Not yet verified (Phase 1 dogfood items):
 - an event arriving mid-turn, for example while the Reviewer subagent
   runs *(settled by Amendment 1: S1)*
 - the monitor-expiry notice re-invoking the session
-- behavior across a daemon restart *(settled by Amendment 1: S4 — the
-  session itself ends)*
+- behavior across a daemon restart *(partly settled by Amendment 1: S4 —
+  on a transient daemon, a stop ends the session; a restart with a
+  successor daemon and a non-transient daemon remain unverified)*
 - a real Orchestrator model ending its turn rather than polling
   *(settled by Amendment 1: S1)*
 
@@ -322,8 +323,9 @@ fallback (item 6) rather than the default.
   - If a Monitor event is dropped, the Orchestrator learns of the result
     only at the monitor's expiry notice. It then re-checks the issue by
     starting a new watch, which returns the terminal result at once.
-  - If the expiry notice is also lost, the wait is unbounded. A daemon
-    stop does not cause this: it ends the whole session (Amendment 1).
+  - If the expiry notice is also lost, the wait is unbounded. A stop of
+    a transient daemon does not cause this: it ends the whole session
+    (Amendment 1). A non-transient daemon is not verified.
   - Phase 2 decides from real runs whether an external watchdog is
     needed. It could be built on the cron/at scheduler from ADR-0016
     Phase 3. *Amendment 1: not now.*
@@ -358,7 +360,7 @@ container (#766 comment 7672551858).
 | Scenario | Result |
 |---|---|
 | S1: two Workers in parallel | ✅ One Monitor per issue, with the item 2 command verbatim. The Orchestrator ended its turn after arming them: no `sleep`, `run_in_background`, `process-status.sh` or foreground `watch.sh`. Each result woke it alone. Two results 7s apart were both handled. A result that arrived while the Reviewer ran was handled after it. |
-| S2: backfill at one slot | ✅ The queued issue was spawned and armed 4s after the first result. The first `spawn-worker.sh` exit 2 was kept as queued, not treated as a failure. |
+| S2: backfill at one slot | ✅ The queued issue was spawned 4s and armed 10s after the first result. The first `spawn-worker.sh` exit 2 was kept as queued, not treated as a failure. |
 | S3: a 36-minute Worker | ✅ The chunk ended with `watching` at 1530s, before the 30-minute deadline. The Orchestrator re-armed once and resumed counting from 1533s. |
 | S4: `claude daemon stop --keep-workers --any` mid-wait | ❌ About 60s later, the Orchestrator, its Worker and the Monitor were gone. No new daemon started. |
 

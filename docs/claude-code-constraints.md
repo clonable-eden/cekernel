@@ -117,13 +117,13 @@ the spawned process's environment keeps Bash calls truly in the foreground.
     blocks an unattended session.
   - An agent gets Monitor only when its `tools` frontmatter lists it.
     Verified for `--agent cekernel:orchestrator` under `--plugin-dir`.
-  - In real Orchestrator runs (ADR-0025 Phase 2, #766), a
+  - In one real Orchestrator run (ADR-0025 Phase 2 S3, #766), a
     `watch.sh --chunk 1500` Monitor ended with `watching` about 25 minutes
     in, before the 30-minute deadline, and the Orchestrator re-armed it.
     Whether the deadline itself is honored under `--bg`, and whether its
     expiry notice wakes the session, remain unobserved.
   - A Monitor is part of its session and dies with it, for example
-    after a daemon stop (see Background Agent Sessions below).
+    after a transient daemon's stop (see Background Agent Sessions below).
   - Without the flag, a background Bash completion also re-invoked a
     session whose turn had ended (#675 probe 1). The flag stays for the
     reasons in ADR-0025: sequential scripts, foreground Reviewer, no
