@@ -33,10 +33,7 @@ adr() { touch "${ADR}/$1"; }
   assert_match "stderr names 0018" "0018" "$stderr"
   assert_match "stderr names 0018-stop-hook.md" "0018-stop-hook.md" "$stderr"
   assert_match "stderr names 0018-platform-contracts.md" "0018-platform-contracts.md" "$stderr"
-  if [[ "$stderr" == *"0017-other.md"* ]]; then
-    echo "unique ADR reported as duplicate: $stderr"
-    return 1
-  fi
+  assert_not_match "unique ADR not reported" "0017-other.md" "$stderr"
 }
 
 @test "three ADRs share a number: all three are reported" {
@@ -85,9 +82,31 @@ adr() { touch "${ADR}/$1"; }
   assert_match "stderr names not a directory" "not a directory" "$stderr"
 }
 
-@test "defaults to docs/adr of the repository (which has no duplicates)" {
+# Default path: the script resolves ../../docs/adr from its own location.
+# Run a copy inside a scratch repo layout so the test does not depend on
+# the real docs/adr (a real duplicate must surface through the CI check
+# step, not as an opaque failure here).
+fake_repo_check() {
+  FAKE="${BATS_TEST_TMPDIR}/repo"
+  mkdir -p "${FAKE}/scripts/ci" "${FAKE}/docs/adr"
+  cp "$CHECK" "${FAKE}/scripts/ci/"
+}
+
+@test "no argument: checks docs/adr next to the script (clean)" {
+  fake_repo_check
+  touch "${FAKE}/docs/adr/0001-a.md" "${FAKE}/docs/adr/0002-b.md"
   cd "$BATS_TEST_TMPDIR"
-  run "$CHECK"
+  run "${FAKE}/scripts/ci/check-adr-numbers.sh"
   assert_eq "exit code" "0" "$status"
   assert_eq "stdout" "" "$output"
+}
+
+@test "no argument: checks docs/adr next to the script (duplicate)" {
+  fake_repo_check
+  touch "${FAKE}/docs/adr/0007-a.md" "${FAKE}/docs/adr/0007-b.md"
+  cd "$BATS_TEST_TMPDIR"
+  run --separate-stderr "${FAKE}/scripts/ci/check-adr-numbers.sh"
+  assert_eq "exit code" "1" "$status"
+  assert_match "stderr names 0007-a.md" "0007-a.md" "$stderr"
+  assert_match "stderr names 0007-b.md" "0007-b.md" "$stderr"
 }
