@@ -123,10 +123,19 @@ teardown() {
   assert_not_match "not failed" '"result":"failed"' "$output"
 }
 
-@test "wait-ci returns watching when the chunk expires while waiting for checks" {
-  mock_bin gh 'echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2; exit 1'
-  export CEKERNEL_CI_REGISTER_GRACE=60
-  export CEKERNEL_CI_CHUNK_TIMEOUT=2
+@test "wait-ci returns watching when the chunk expires after checks register" {
+  # First call: no checks yet. Second call: checks pending, --watch blocks.
+  mock_bin gh '
+    n=$(cat "${BATS_TEST_TMPDIR}/gh-calls" 2>/dev/null || echo 0)
+    n=$((n + 1)); echo "$n" > "${BATS_TEST_TMPDIR}/gh-calls"
+    if [[ "$n" -eq 1 ]]; then
+      echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2
+      exit 1
+    fi
+    exec sleep 60
+  '
+  export CEKERNEL_CI_REGISTER_GRACE=4
+  export CEKERNEL_CI_CHUNK_TIMEOUT=6
 
   run bash "$WAIT_CI_SCRIPT" 228
   assert_eq "exits 0" "0" "$status"
@@ -136,6 +145,17 @@ teardown() {
 @test "wait-ci exits 1 on a non-integer CEKERNEL_CI_REGISTER_GRACE" {
   mock_bin gh 'echo "All checks were successful"; exit 0'
   export CEKERNEL_CI_REGISTER_GRACE=abc
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_eq "exits 1" "1" "$status"
+}
+
+@test "wait-ci exits 1 when CEKERNEL_CI_REGISTER_GRACE is not shorter than the chunk" {
+  # Elapsed time restarts at 0 on every call, so a grace >= chunk would
+  # return watching forever and never reach no-checks.
+  mock_bin gh 'echo "All checks were successful"; exit 0'
+  export CEKERNEL_CI_CHUNK_TIMEOUT=5
+  export CEKERNEL_CI_REGISTER_GRACE=5
 
   run bash "$WAIT_CI_SCRIPT" 1
   assert_eq "exits 1" "1" "$status"
