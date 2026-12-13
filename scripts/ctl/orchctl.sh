@@ -135,6 +135,7 @@ resolve_target() {
     for m in "${matches[@]}"; do
       echo "  - ${m}" >&2
     done
+    echo "Pick one with: <issue> --session <id>" >&2
     return 1
   fi
 
@@ -527,7 +528,34 @@ cmd_recover() {
   echo "Run: orchctl resume ${RESOLVED_ISSUE}" >&2
 }
 
-# ── resume: Resume a SUSPENDED or TERMINATED/crashed worker ──
+# ── Helper: liveness of the orchestrator owning the resolved session ──
+# Prints dead | alive | unknown (ADR-0023 Decision 4, #737).
+# Degradation policy (ADR-0018 — refuse on doubt): only a done / stopped /
+# not-listed verdict is dead. query-failed, unknown-value and
+# stale-blocked count as alive — the gc triple guard is not applied
+# here. A session gc already reaped (orchestrator.reaped) and a legacy
+# pid-only session (pre-v2: no token to verify; gc treats it as dead too)
+# are dead. No metadata at all is unknown: the spawn may have succeeded
+# without capturing a token, so the orchestrator may still be running.
+orchestrator_liveness() {
+  local sdir="$1"
+  local token_file="${sdir}/orchestrator.claude-session-id"
+  if [[ -f "$token_file" ]]; then
+    local token verdict
+    token=$(tr -d '[:space:]' < "$token_file")
+    verdict=$(claude_bg_token_verdict "$token" 2>/dev/null) || true
+    case "$verdict" in
+      done|stopped|not-listed) echo "dead" ;;
+      *) echo "alive" ;;
+    esac
+  elif [[ -f "${sdir}/orchestrator.reaped" || -f "${sdir}/orchestrator.pid" ]]; then
+    echo "dead"
+  else
+    echo "unknown"
+  fi
+}
+
+# ── resume: Resume a SUSPENDED, TERMINATED/crashed, or human-suspended worker ──
 cmd_resume() {
   resolve_target "$@" || return 1
   set_ipc_context
@@ -543,10 +571,29 @@ cmd_resume() {
     can_resume=1
   elif [[ "$state" == "TERMINATED" && "$detail" == crashed* ]]; then
     can_resume=1
+  elif [[ "$state" == "TERMINATED" && "$detail" == cancelled:SUSPEND* ]]; then
+    # Human-suspended (ADR-0023 Decision 4): the owning orchestrator
+    # resumes it itself while alive; a human resume would take one of its
+    # slots and make its own --resume fail on the issue lock.
+    case "$(orchestrator_liveness "$CEKERNEL_IPC_DIR")" in
+      dead) can_resume=1 ;;
+      alive)
+        echo "Error: worker #${RESOLVED_ISSUE} was suspended, and its Orchestrator" \
+          "(session ${RESOLVED_SESSION}) may still be running — the Orchestrator resumes it." \
+          "Retry once the Orchestrator has ended." >&2
+        return 1
+        ;;
+      *)
+        echo "Error: worker #${RESOLVED_ISSUE} was suspended, but session ${RESOLVED_SESSION}" \
+          "has no Orchestrator record to verify (no session token, reaped marker, or pid)." \
+          "The Orchestrator may still be running; refusing to resume." >&2
+        return 1
+        ;;
+    esac
   fi
 
   if [[ "$can_resume" -eq 0 ]]; then
-    echo "Error: cannot resume worker #${RESOLVED_ISSUE} in state ${state} (must be SUSPENDED or TERMINATED/crashed)" >&2
+    echo "Error: cannot resume worker #${RESOLVED_ISSUE} in state ${state} (must be SUSPENDED, TERMINATED/crashed, or TERMINATED/cancelled:SUSPEND)" >&2
     return 1
   fi
 
