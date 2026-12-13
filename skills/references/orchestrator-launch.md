@@ -93,4 +93,11 @@ export CEKERNEL_AGENT_REVIEWER=<agent-name> && \
 "${CEKERNEL_SCRIPTS}/ctl/spawn-orchestrator.sh" "<prompt>"
 ```
 
-The script launches a `claude --bg --agent` background session supervised by the on-demand daemon and returns the captured Claude Code session token on stdout. The Orchestrator then autonomously executes: triage → Worker spawning → completion monitoring → review coordination → merge decision and cleanup.
+The script launches a `claude --bg --agent` background session supervised by the on-demand daemon and returns the captured Claude Code session token on stdout.
+
+If it fails, read its stderr before doing anything else:
+
+- `may still be running`: an Orchestrator may exist — either this spawn succeeded but its session token could not be captured, or the session dir already holds an earlier launch's metadata (#749). **Do not launch again** — a second Orchestrator would take the same issues. Report the message, including the session dir it names, to the user and stop.
+- `no session created`, or any other failure: no Orchestrator was started. Retry from Step D (a new session); never re-run Step E alone.
+
+On success, the Orchestrator autonomously executes: triage → Worker spawning → completion monitoring → review coordination → merge decision and cleanup.

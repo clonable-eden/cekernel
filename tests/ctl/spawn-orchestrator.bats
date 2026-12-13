@@ -222,6 +222,30 @@ enqueue_capture() {
   assert_match "stderr names the session dir" "$CEKERNEL_IPC_DIR" "$output"
 }
 
+@test "spawn refuses a session dir that already holds orchestrator metadata, touching nothing (#749)" {
+  # A re-run of Step E alone against a dir whose earlier launch may still
+  # be running: its env.sh must survive even if this run fails before --bg.
+  echo "export CEKERNEL_SESSION_ID=earlier" > "${CEKERNEL_IPC_DIR}/env.sh"
+  export CEKERNEL_CLAUDE_SETTINGS="${BATS_TEST_TMPDIR}/nope.json"   # would fail before --bg
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_eq "earlier env.sh untouched" "export CEKERNEL_SESSION_ID=earlier" \
+    "$(cat "${CEKERNEL_IPC_DIR}/env.sh")"
+  assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+  assert_match "stderr names the session dir" "$CEKERNEL_IPC_DIR" "$output"
+}
+
+@test "spawn refuses a session dir whose earlier launch recorded a session token (#749)" {
+  echo "$FULL_UUID" > "${CEKERNEL_IPC_DIR}/orchestrator.claude-session-id"
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
+  assert_not_exists "no env.sh written over the earlier launch" "${CEKERNEL_IPC_DIR}/env.sh"
+  assert_eq "earlier token untouched" "$FULL_UUID" \
+    "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.claude-session-id")"
+}
+
 # ── env.sh generation (#652) ──
 
 @test "spawn generates env.sh in CEKERNEL_IPC_DIR with CEKERNEL_* vars" {
