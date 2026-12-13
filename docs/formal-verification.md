@@ -86,8 +86,8 @@ These hold for every slice unless a slice says otherwise.
 | Windows of a few milliseconds between two writes by the same script are excluded when they race an LLM step that takes seconds | Hypothesis G (`spawn.sh` READY overwriting a Worker RUNNING) | Recorded as a modeling artifact, not a bug |
 | `claude stop` may fail | `cleanup-worktree.sh` calls `backend_kill_worker ... \|\| true` | Required for #703's slot overflow and the resurrection paths |
 | A blocked session can be approved by a human | `claude attach` is the documented way to answer a background session's permission prompt ([agent-view docs](https://code.claude.com/docs/en/agent-view.md)) | `CanUnblock` constant. #703 depends on it |
-| Grace periods race freely with Worker phase boundaries | Grace is wall-clock (120 s). Phases take minutes | Either may come first. #704 depended on it (retired preemption path); slice 2's TERM on timeout still does |
-| Weak fairness for the Orchestrator, each Worker, and issue arrival (liveness only) | Without fairness, "nobody acts" is itself a liveness violation | Crash and blocked are excluded from the liveness slice, because they defeat progress under any fairness |
+| Grace periods race freely with Worker phase boundaries | Grace is wall-clock (120 s). Phases take minutes | Either may come first. #704 depended on it (retired preemption path). Slice 2 does not model grace; there the Worker's own write interleaves with the TERM handler |
+| Weak fairness for the Orchestrator and each Worker (liveness only; `Yield.tla` is the only module with liveness properties). The retired `Preemption.tla` also gave issue arrival weak fairness. The human's `Suspend` has none | Without fairness, "nobody acts" is itself a liveness violation | Crash and blocked are excluded from the liveness slice, because they defeat progress under any fairness |
 | LLM protocol steps that `orchestrator.md` leaves unspecified are nondeterministic | Within the queue, which issue goes first (nice order is not modeled). The preemption slice also left open how to handle `cancelled` caused by TERM and whether to retry a failed `--resume`; `orchestrator.md` now specifies both | All branches are explored |
 | A human suspends an issue at most once, and need not suspend at all | `orchctl suspend` is a human action (ADR-0023 Decision 3). Endless suspend/resume cycles are the human's choice, not a protocol defect | `Yield.tla`: `Suspend` is an environment action without fairness, bounded by `suspends` |
 | Holder values (session tokens) are never reused | Applies to the #701 symlink fix | PID holders (`$$`) carry a theoretical reuse risk for a short time |
@@ -124,13 +124,18 @@ ADR-0023 retired the Orchestrator-initiated `Preempt` action and its
 grace-and-stop path, which `Preemption.tla` modelled (#700, #704). `Yield.tla`
 replaces it with the human yield: both issues are queued at start (no
 arrivals), and a human may suspend a running Worker once per issue.
+`SpawnFresh` and `Resume` are enabled as soon as a slot is free, even before
+the Orchestrator has processed the completion that freed it, whereas
+`orchestrator.md` (Queuing step 3) backfills after processing it. The model
+therefore explores a superset of the real orderings: sound for safety, and
+the liveness properties hold on the larger set.
 
 | Action | Script / protocol |
 |---|---|
 | `Suspend` | `orchctl suspend` (`cmd_suspend`): writes `SUSPEND` to the signal file in READY / RUNNING / WAITING |
 | `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L41-53) |
 | `WorkerFinish` | `notify-complete.sh merged`. No signal check, so a late SUSPEND stays in the signal file until cleanup |
-| `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (L93-96, exit 2), then `issue_lock_acquire` for fresh and `--resume` alike (L99-106, the #700 handover). Without the lock, `issue_lock_update_pid` (L395) fails and `trap ERR` rolls back |
+| `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (L92-96, exit 2), then `issue_lock_acquire` for fresh and `--resume` alike (L98-106, the #700 handover). Without the lock, `issue_lock_update_pid` (L395) fails and `trap ERR` rolls back |
 | `Resume` guard | `orchestrator.md` Auto-Resume: the queue first, the Suspended Issues List only when the queue is empty |
 | `Resume` rollback branch | `orchestrator.md` Error Handling: a non-zero exit other than the listed exit 2 cases removes the issue from the list and escalates |
 | `Complete` | `orchestrator.md` result dispatch: `merged` → cleanup; `cancelled` / SUSPEND → Suspended Issues List, no cleanup |
