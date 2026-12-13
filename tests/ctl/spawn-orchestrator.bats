@@ -174,6 +174,29 @@ enqueue_capture() {
     "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.spawned")"
 }
 
+@test "spawn records the session's repo root to orchestrator.repo-root (#737)" {
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "exit status" "0" "$status"
+
+  assert_file_exists "repo root recorded" \
+    "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
+  assert_eq "repo root is the absolute toplevel of the spawning repo" \
+    "$(git -C "$REPO" rev-parse --show-toplevel)" \
+    "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.repo-root")"
+}
+
+@test "spawn records the repo root even when session-ID capture fails (#737)" {
+  # Unmatched short ID, empty roster → capture fails (exit 1), but a
+  # session dir may still be left behind for gc to judge.
+  mock_claude_enqueue_short_id "zzzzzzzz"
+  run_spawn "test prompt"
+  assert_eq "exit status" "1" "$status"
+  assert_eq "repo root recorded before the spawn" \
+    "$(git -C "$REPO" rev-parse --show-toplevel)" \
+    "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.repo-root" 2>/dev/null)"
+}
+
 # ── conditional --bare (ADR-0016 Amendment 1) ──
 
 # ── env.sh generation (#652) ──
