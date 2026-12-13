@@ -10,6 +10,8 @@ Worker lifecycle events are recorded in the session-scoped log directory.
 $CEKERNEL_VAR_DIR/ipc/{CEKERNEL_SESSION_ID}/
 ├── orchestrator.claude-session-id # Claude Code session UUID (captured by spawn-orchestrator.sh)
 ├── orchestrator.spawned  # Orchestrator spawn timestamp (epoch, spawn-orchestrator.sh)
+├── orchestrator.repo-root # Absolute repo root of the session (spawn-orchestrator.sh, #737)
+├── orchestrator.reaped   # gc reaped the dead Orchestrator but kept resume records: verdict, reaped_at, repo_root (#737)
 ├── env.sh                # Orchestrator env delivery script (#652, spawn-orchestrator.sh)
 ├── orchestrator.settings.json # Merged --settings file, owner-only (#702, spawn-orchestrator.sh)
 ├── repo                  # Repo name for orchctl ls/ps filtering (orchestrator-launch)

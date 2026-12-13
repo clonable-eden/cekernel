@@ -84,6 +84,10 @@ CEKERNEL_SHARED_SCRIPTS="$(cd "${SCRIPT_DIR}/../shared" && pwd)"
     "$CEKERNEL_SHARED_SCRIPTS"
 } > "${CEKERNEL_IPC_DIR}/env.sh"
 
+# NOTE: every file this script writes into ${CEKERNEL_IPC_DIR} must also
+# be listed in the dead-orchestrator metadata sweep of `orchctl gc`
+# (step 3), or the session dir can never be removed (#742).
+
 # ── Record the session's repo root (#737) ──
 # orchctl gc copies it into orchestrator.reaped so that suspended/crashed
 # records are released only by a gc running in the same repo. Written
