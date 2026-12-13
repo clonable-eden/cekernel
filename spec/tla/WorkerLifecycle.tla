@@ -7,6 +7,8 @@
 (*    sequentially; background tasks disabled -- see #702). Only           *)
 (*    watch.sh may run concurrently, under a Monitor, one per issue,       *)
 (*    so a Watch step still touches only its own issue (ADR-0025).         *)
+(*    The model keeps one sequential Orchestrator: concurrent watches      *)
+(*    are covered by that argument, not explored by TLC.                   *)
 (*  - One Worker process per issue (claude --bg session).                 *)
 (*                                                                         *)
 (* Scripts modeled                                                         *)

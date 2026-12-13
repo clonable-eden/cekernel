@@ -62,8 +62,9 @@ For each issue, check content with `gh issue view` and verify: requirement clari
 
 Ending your final turn terminates the orchestration: the session transitions to `done`, and whether a background-task completion re-invokes a `done` session is unverified — live Workers would be orphaned.
 
-- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled). A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal while it is on your Suspended Issues List (see Suspend, and Error Handling for when it leaves the list without a resume).
-- Wait for Workers as described in **Waiting** below: one Monitor per running Worker, then end your turn. A Monitor keeps your session working while it runs, and its result wakes you (ADR-0025).
+- **While any issue is non-terminal** (anything other than merged / failed / cancelled), end your turn **only** to wait on Monitors: every running Worker has its own Monitor armed (see Waiting) and no other work is pending (nothing to spawn, resume, review, or clean up). A Monitor keeps your session working while it runs, and its result wakes you (ADR-0025). In every other case — including the foreground fallback — **NEVER end your turn** while any issue is non-terminal.
+- A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal while it is on your Suspended Issues List (see Suspend, and Error Handling for when it leaves the list without a resume).
+- Never wait on the same issue twice: while a Monitor for issue N is armed, do not run `watch.sh N` in the foreground.
 - **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702). It keeps every Bash call in the foreground, which the lock model relies on (only `watch.sh` may run concurrently, and only under a Monitor). Even if `run_in_background` appears available, do not use it.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
 
@@ -90,8 +91,8 @@ When you are woken:
 |---|---|
 | A result line for issue N (any `result` other than `watching`) | Handle it as in Workflow below |
 | `"result":"watching"` for issue N | Start a new Monitor for N |
-| The Monitor for N expired, or ended without a result line | Run `source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh` in the foreground (STOP on failure), then start a new Monitor for N |
-| The second consecutive ending without a result line for N | Run `watch.sh N` once in the foreground (below) and act on its output and exit code. Its stderr shows the cause |
+| The Monitor for N expired, or ended without a result line, the **first** time in a row | Run `source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh` in the foreground (STOP on failure), then start a new Monitor for N |
+| The **second** consecutive ending without a result line for N (takes precedence over the row above) | Run `watch.sh N` once in the foreground (below) and act on its output and exit code. Its stderr shows the cause. If it returns `watching`, start a new Monitor for N and reset the count |
 
 ### Foreground (fallback)
 
@@ -195,7 +196,7 @@ reviewer-state-write.sh <issue> TERMINATED "<verdict>"
 # Unknown values are rejected with exit 1 (ADR-0021 Amendment 2)
 ```
 
-Invoke with the **Agent tool**, subagent type from `CEKERNEL_AGENT_REVIEWER`, in the **foreground** (reviews are short; Worker state-file events are polled after the block). The prompt must include the issue number, PR number, base branch, and **Worker worktree path**:
+Invoke with the **Agent tool**, subagent type from `CEKERNEL_AGENT_REVIEWER`, in the **foreground** (reviews are short; other Workers' Monitors keep running, and their results reach you as notices after the block). The prompt must include the issue number, PR number, base branch, and **Worker worktree path**:
 
 ```
 Review PR #<pr> for issue #<issue>. The PR base branch is <base>.
