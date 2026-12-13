@@ -59,6 +59,8 @@ This replaces the current behavior of immediate force-kill on timeout. The grace
 
 ### 3. Preemption via SUSPEND
 
+> **Superseded by [ADR-0023](./0023-retire-automatic-preemption.md).** The Orchestrator no longer suspends Workers on its own; SUSPEND is a human-initiated yield.
+
 When a high-priority issue arrives and all Worker slots are full, the Orchestrator may SUSPEND a lower-priority Worker to free a slot:
 
 **Decision rules**:
@@ -100,6 +102,8 @@ SUSPEND signal sent
 This mirrors the timeout escalation (Decision 2) and reuses the same grace period variable, keeping configuration surface minimal.
 
 ### 4. Auto-resume of SUSPENDED Workers
+
+> **Amended by [ADR-0023](./0023-retire-automatic-preemption.md).** The backfill order is changed — queued issues first regardless of nice value, suspended issues only when the queue is empty — and a termination condition is added: the Orchestrator ends only when the Suspended Issues List is also empty.
 
 When a Worker slot becomes available and there are SUSPENDED Workers, the Orchestrator resumes them:
 

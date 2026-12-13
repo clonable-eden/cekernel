@@ -47,7 +47,7 @@ graph LR
 | page cache | `.cekernel-task.md` (issue data pre-extracted at spawn) |
 | `ulimit -u` (max processes) | `CEKERNEL_MAX_ORCH_CHILDREN` |
 | `ps aux` | `process-status.sh` |
-| process scheduler | Orchestrator queuing logic (priority queue + preemption) |
+| process scheduler | Orchestrator queuing logic (priority queue; human-initiated suspend/resume, ADR-0023) |
 | semaphore | Concurrency guard via non-TERMINATED state count |
 | `flock` / mutex | `issue-lock.sh` (repo × issue lockfile) |
 | `cron` / `systemd timer` | `/cron` skill + OS-native schedulers (launchd/crontab) |
