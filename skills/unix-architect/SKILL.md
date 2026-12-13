@@ -64,7 +64,7 @@ Only surface constraints that materially affect the design. If none interact wit
 
 ### Phase 6a: Write the ADR
 
-Determine the next number (`ls docs/adr/*.md 2>/dev/null | sort -V | tail -1`; start at `0001` if none, creating the directory if needed). Read `skills/references/adr-template.md` (relative to this skill: `${CLAUDE_SKILL_DIR}/../references/adr-template.md`) and write the ADR in that format.
+Determine the next number (`ls docs/adr/*.md 2>/dev/null | sort -V | tail -1`; start at `0001` if none, creating the directory if needed; CI rejects a number another ADR already uses, see ADR-0024). Read `skills/references/adr-template.md` (relative to this skill: `${CLAUDE_SKILL_DIR}/../references/adr-template.md`) and write the ADR in that format.
 
 ## Workflow — Review Mode
 

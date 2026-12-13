@@ -221,6 +221,10 @@ Architecture Decision Records are stored in [`docs/adr/`](./docs/adr/). Use `/un
 
 Numbering: check the latest file with `ls docs/adr/*.md | sort -V | tail -1` and increment.
 
+Parallel authors can take the same number. CI fails when two ADRs share a number
+(`scripts/ci/check-adr-numbers.sh`, ADR-0024). To fix it, rename the ADR that has not
+merged yet to the next free number and update its references.
+
 Status lifecycle: `Proposed` → `Accepted` (or `Rejected`). Amendments are added as subsections within the original ADR.
 
 ## Testing
@@ -347,6 +351,9 @@ GitHub Actions runs `bats --recursive tests/` when changes are detected. PRs tha
 `tla.yml` runs TLC on every config in `spec/tla/` and compares each result with
 `spec/tla/manifest.txt` (`spec/tla/check.sh`, ADR-0022) when `spec/tla/` changes.
 To run it locally: `spec/tla/check.sh --jar /path/to/tla2tools.jar`.
+
+The same `test` job also runs `scripts/ci/check-adr-numbers.sh`, which fails when two
+ADRs in `docs/adr/` share a number (ADR-0024).
 
 ### Workflow Lockfile
 
