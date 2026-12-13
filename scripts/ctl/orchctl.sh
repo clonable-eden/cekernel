@@ -903,10 +903,30 @@ cmd_gc() {
   # Only when it is verifiable that no worktree remains: the session's
   # reaped marker names exactly this gc's repo root, and that repo has no
   # .worktrees/issue/{N}-* — otherwise keep (ADR-0018: never reap on doubt).
+  # --dry-run writes no marker in step 3, so the markers it would write
+  # are recorded here ("<session_dir><TAB><repo_root>") and stand in for
+  # them in step 4 — the report then matches what a real run removes.
+  local planned_markers_file
+  planned_markers_file=$(mktemp /tmp/cekernel-gc-markers.XXXXXX)
+
+  # _gc_marker_root <session_dir> — print the repo root a reaped marker
+  # (written, or planned under --dry-run) names; return 1 if none.
+  _gc_marker_root() {
+    local marker="${1}orchestrator.reaped"
+    if [[ -f "$marker" ]]; then
+      sed -n 's/^repo_root=//p' "$marker" | head -n 1
+      return 0
+    fi
+    local planned
+    planned=$(awk -F '\t' -v d="$1" '$1 == d { print $2; found = 1 } END { exit !found }' \
+      "$planned_markers_file") || return 1
+    printf '%s\n' "$planned"
+  }
+
   _gc_record_releasable() {
-    local sdir="$1" issue="$2" marker="${1}orchestrator.reaped" marker_root wt
-    [[ -n "$gc_root" && -f "$marker" ]] || return 1
-    marker_root=$(sed -n 's/^repo_root=//p' "$marker" | head -n 1)
+    local sdir="$1" issue="$2" marker_root wt
+    [[ -n "$gc_root" ]] || return 1
+    marker_root=$(_gc_marker_root "$sdir") || return 1
     [[ -n "$marker_root" && "$marker_root" == "$gc_root" ]] || return 1
     for wt in "${gc_root}/.worktrees/issue/${issue}-"*; do
       [[ -e "$wt" ]] && return 1
@@ -1193,13 +1213,14 @@ cmd_gc() {
       # records exist: otherwise the emptied dir is removed as before (#678).
       if _gc_session_has_resumable "$session_dir"; then
         local reaped_marker="${session_dir}orchestrator.reaped"
+        local reaped_root=""
+        if [[ -f "${session_dir}orchestrator.repo-root" ]]; then
+          reaped_root=$(head -n 1 "${session_dir}orchestrator.repo-root")
+        fi
         if [[ "$dry_run" -eq 1 ]]; then
           echo "[dry-run] would write reaped marker: $reaped_marker" >&2
+          printf '%s\t%s\n' "$session_dir" "$reaped_root" >> "$planned_markers_file"
         else
-          local reaped_root=""
-          if [[ -f "${session_dir}orchestrator.repo-root" ]]; then
-            reaped_root=$(head -n 1 "${session_dir}orchestrator.repo-root")
-          fi
           {
             printf 'verdict=%s\n' "${orch_verdict:-legacy-pid}"
             printf 'reaped_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1271,7 +1292,7 @@ cmd_gc() {
       # The reaped marker lives as long as the records it vouches for
       # (#737): drop it with the last one so the dir can be removed (#678).
       local reaped_marker="${session_dir}orchestrator.reaped"
-      if [[ -f "$reaped_marker" ]]; then
+      if _gc_marker_root "$session_dir" >/dev/null; then
         local marker_held=0 held_sf held_issue
         for held_sf in "$session_dir"worker-*.state; do
           [[ -f "$held_sf" ]] || continue
@@ -1301,8 +1322,8 @@ cmd_gc() {
     done
   fi
 
-  # ── Cleanup temp file ──
-  rm -f "$active_issues_file"
+  # ── Cleanup temp files ──
+  rm -f "$active_issues_file" "$planned_markers_file"
 
   # ── 5. Escalation-residue sweep: worktrees + locks vs PR state (#671) ──
   # ADR-0021 Amendment 2 (γ): escalation preserves the worktree and lock
