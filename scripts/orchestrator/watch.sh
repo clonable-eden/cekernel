@@ -90,14 +90,18 @@ log_event() {
 }
 
 # ── Helper: is the watch.sh process that forked this watcher still live? ──
-# A SIGKILLed parent can linger as a zombie until reaped, so a zombie
-# counts as gone. `$$` in a subshell is still the parent's PID.
+# `kill -0` decides. A SIGKILLed parent can linger as a zombie until
+# reaped, which `kill -0` still reports as present, so `ps` refines it
+# when available. Without `ps` (or if it fails) only the zombie case is
+# lost: the parent is treated as alive, never silently as gone.
+# `$$` in a subshell is still the parent's PID.
 WATCH_PID=$$
 parent_alive() {
+  kill -0 "$WATCH_PID" 2>/dev/null || return 1
   local st
-  st=$(ps -o stat= -p "$WATCH_PID" 2>/dev/null) || return 1
+  st=$(ps -o stat= -p "$WATCH_PID" 2>/dev/null) || return 0
   st="${st// /}"
-  [[ -n "$st" && "$st" != Z* ]]
+  [[ "$st" != Z* ]]
 }
 
 # Monitor each Worker in parallel
