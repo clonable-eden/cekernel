@@ -19,10 +19,12 @@
 #     The Worker re-calls wait-ci.sh on a "watching" result.
 #   CEKERNEL_CI_REGISTER_GRACE — Seconds to wait for the first check to
 #     register before giving up with "no-checks" (default: 120, lowered
-#     to CEKERNEL_CI_CHUNK_TIMEOUT - 1 when the chunk is shorter). Counted
-#     within one invocation, so a value set explicitly must be a
-#     non-negative integer shorter than the chunk, else exit 1 (a longer
-#     grace would return "watching" forever).
+#     to half the chunk when the chunk is shorter than 240). Counted
+#     within one invocation, and checked every second between gh calls,
+#     but a gh call already running finishes first. It must therefore be
+#     a non-negative integer of at most half the chunk, else exit 1:
+#     otherwise the chunk could expire before the grace on every call,
+#     returning "watching" forever.
 #
 # Output (JSON to stdout):
 #   {"result":"passed","pr":<N>}     — All CI checks passed
@@ -34,26 +36,35 @@
 #
 # Exit codes:
 #   0 — Always (caller inspects JSON result)
-#   1 — Usage error (missing argument, invalid CEKERNEL_CI_REGISTER_GRACE)
+#   1 — Usage error (missing argument, invalid CEKERNEL_CI_CHUNK_TIMEOUT
+#       or CEKERNEL_CI_REGISTER_GRACE)
 set -euo pipefail
 
 PR_NUMBER="${1:?Usage: wait-ci.sh <pr-number>}"
 CHUNK_TIMEOUT="${CEKERNEL_CI_CHUNK_TIMEOUT:-540}"
-if [[ -n "${CEKERNEL_CI_REGISTER_GRACE:-}" ]]; then
-  REGISTER_GRACE="$CEKERNEL_CI_REGISTER_GRACE"
-else
-  REGISTER_GRACE=120
-  [[ "$CHUNK_TIMEOUT" -le "$REGISTER_GRACE" ]] && REGISTER_GRACE=$((CHUNK_TIMEOUT > 0 ? CHUNK_TIMEOUT - 1 : 0))
-fi
 REGISTER_POLL=3
 
-if [[ ! "$REGISTER_GRACE" =~ ^[0-9]+$ ]]; then
-  echo "Error: CEKERNEL_CI_REGISTER_GRACE must be a non-negative integer (got '${REGISTER_GRACE}')" >&2
+if [[ ! "$CHUNK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: CEKERNEL_CI_CHUNK_TIMEOUT must be a positive integer (got '${CHUNK_TIMEOUT}')" >&2
   exit 1
 fi
-if [[ "$REGISTER_GRACE" -ge "$CHUNK_TIMEOUT" ]]; then
-  echo "Error: CEKERNEL_CI_REGISTER_GRACE (${REGISTER_GRACE}) must be shorter than CEKERNEL_CI_CHUNK_TIMEOUT (${CHUNK_TIMEOUT})" >&2
-  exit 1
+MAX_GRACE=$((CHUNK_TIMEOUT / 2))
+
+if [[ -n "${CEKERNEL_CI_REGISTER_GRACE:-}" ]]; then
+  REGISTER_GRACE="$CEKERNEL_CI_REGISTER_GRACE"
+  if [[ ! "$REGISTER_GRACE" =~ ^[0-9]+$ ]]; then
+    echo "Error: CEKERNEL_CI_REGISTER_GRACE must be a non-negative integer (got '${REGISTER_GRACE}')" >&2
+    exit 1
+  fi
+  if [[ "$REGISTER_GRACE" -gt "$MAX_GRACE" ]]; then
+    echo "Error: CEKERNEL_CI_REGISTER_GRACE (${REGISTER_GRACE}) must be at most half of CEKERNEL_CI_CHUNK_TIMEOUT (${CHUNK_TIMEOUT})" >&2
+    exit 1
+  fi
+else
+  REGISTER_GRACE=120
+  if [[ "$REGISTER_GRACE" -gt "$MAX_GRACE" ]]; then
+    REGISTER_GRACE="$MAX_GRACE"
+  fi
 fi
 
 result() {
@@ -65,8 +76,12 @@ ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/cekernel-wait-ci.XXXXXX")
 trap 'rm -f "$ERR_FILE"' EXIT
 
 # Sleep one second, returning "watching" once the chunk is used up.
+# Between gh calls (no GH_PID), return "no-checks" once the grace is up.
 ELAPSED=0
 tick() {
+  if [[ -z "${GH_PID:-}" && $ELAPSED -ge $REGISTER_GRACE ]]; then
+    result no-checks
+  fi
   if [[ $ELAPSED -ge $CHUNK_TIMEOUT ]]; then
     if [[ -n "${GH_PID:-}" ]]; then
       kill "$GH_PID" 2>/dev/null || true
@@ -98,7 +113,7 @@ while :; do
   grep -q "no checks reported" "$ERR_FILE" || result failed
 
   # No checks registered yet: retry until the grace period runs out
-  [[ $ELAPSED -ge $REGISTER_GRACE ]] && result no-checks
+  # (tick returns no-checks once it has)
   for _ in $(seq "$REGISTER_POLL"); do
     tick
   done
