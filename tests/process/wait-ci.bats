@@ -87,3 +87,55 @@ teardown() {
   args=$(cat "${BATS_TEST_TMPDIR}/gh-args.log")
   assert_match "pr checks with --watch" "pr checks 42 --watch" "$args"
 }
+
+# ── Checks not registered yet (#768) ──
+# `gh pr checks --watch` exits non-zero with "no checks reported" when the
+# PR has no checks yet (right after `gh pr create`). That is not a failure.
+
+@test "wait-ci waits for checks to register instead of reporting failed" {
+  mock_bin gh '
+    n=$(cat "${BATS_TEST_TMPDIR}/gh-calls" 2>/dev/null || echo 0)
+    n=$((n + 1)); echo "$n" > "${BATS_TEST_TMPDIR}/gh-calls"
+    if [[ "$n" -eq 1 ]]; then
+      echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2
+      exit 1
+    fi
+    echo "All checks were successful"
+    exit 0
+  '
+  export CEKERNEL_CI_REGISTER_GRACE=30
+
+  run bash "$WAIT_CI_SCRIPT" 223
+  assert_eq "exits 0" "0" "$status"
+  assert_match "result is passed" '"result":"passed"' "$output"
+  assert_eq "gh called twice" "2" "$(cat "${BATS_TEST_TMPDIR}/gh-calls")"
+}
+
+@test "wait-ci reports no-checks when none register within the grace period" {
+  mock_bin gh 'echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2; exit 1'
+  export CEKERNEL_CI_REGISTER_GRACE=0
+
+  run bash "$WAIT_CI_SCRIPT" 227
+  assert_eq "exits 0" "0" "$status"
+  assert_match "result is no-checks" '"result":"no-checks"' "$output"
+  assert_match "pr number" '"pr":227' "$output"
+  assert_not_match "not failed" '"result":"failed"' "$output"
+}
+
+@test "wait-ci returns watching when the chunk expires while waiting for checks" {
+  mock_bin gh 'echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2; exit 1'
+  export CEKERNEL_CI_REGISTER_GRACE=60
+  export CEKERNEL_CI_CHUNK_TIMEOUT=2
+
+  run bash "$WAIT_CI_SCRIPT" 228
+  assert_eq "exits 0" "0" "$status"
+  assert_match "result is watching" '"result":"watching"' "$output"
+}
+
+@test "wait-ci exits 1 on a non-integer CEKERNEL_CI_REGISTER_GRACE" {
+  mock_bin gh 'echo "All checks were successful"; exit 0'
+  export CEKERNEL_CI_REGISTER_GRACE=abc
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_eq "exits 1" "1" "$status"
+}
