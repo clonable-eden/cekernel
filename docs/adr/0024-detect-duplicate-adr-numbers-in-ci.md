@@ -99,8 +99,11 @@ far larger than the rare collision it removes (Rule of Economy).
 
 ### Positive
 
-- A duplicate number cannot reach `main` through a PR whose CI ran
-  against the current `main`.
+- Through an ordinary PR, a duplicate number cannot reach `main`. The
+  `main` ruleset requires `cekernel tests` with
+  `strict_required_status_checks_policy: true`, so the later of two
+  colliding PRs must be brought up to date first. Its CI then reruns on
+  the merge ref and fails.
 - The check works for every kind of author (worktree, clone, cloud
   session), since it does not depend on where the ADR was written.
 - The allocation procedure in CLAUDE.md and `/unix-architect` does not
@@ -110,10 +113,10 @@ far larger than the rare collision it removes (Rule of Economy).
 
 - The collision itself is not prevented. The later PR must rename its
   ADR and fix references to it.
-- A PR whose CI passed before the other ADR merged is not re-checked
-  unless the branch must be up to date before merging. In that case the
-  check fails on the `push` to `main` instead, and the repair happens
-  there.
+- Two paths skip that gate: a merge by the ruleset's bypass actor (the
+  admin role, `bypass_mode: always`) and a direct push. In both cases
+  the duplicate lands on `main`, the check fails on the `push` to
+  `main`, and the repair happens there.
 
 ### Trade-offs
 
