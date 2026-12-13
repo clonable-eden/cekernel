@@ -138,6 +138,16 @@ rm -f "${CEKERNEL_IPC_DIR}/payload-${ISSUE_NUMBER}.b64"
 # Remove empty logs directory only (safe: won't remove if log files remain)
 rmdir "${CEKERNEL_IPC_DIR}/logs" 2>/dev/null || true
 
+# A session gc reaped keeps orchestrator.reaped only while it holds
+# records (#737): the side that removes the last record removes it too.
+if [[ -f "${CEKERNEL_IPC_DIR}/orchestrator.reaped" ]]; then
+  _HELD_RECORD=0
+  for _held_state in "${CEKERNEL_IPC_DIR}"/worker-*.state; do
+    [[ -f "$_held_state" ]] && { _HELD_RECORD=1; break; }
+  done
+  [[ "$_HELD_RECORD" -eq 0 ]] && rm -f "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+fi
+
 # Remove empty session directory
 rmdir "$CEKERNEL_IPC_DIR" 2>/dev/null || true
 

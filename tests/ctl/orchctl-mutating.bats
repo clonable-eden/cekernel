@@ -1442,11 +1442,12 @@ run_gc_in() {
   assert_not_exists "orchestrator token removed" "${IPC}/orchestrator.claude-session-id"
   assert_not_exists "repo-root metadata removed" "${IPC}/orchestrator.repo-root"
   assert_file_exists "reaped marker written" "${IPC}/orchestrator.reaped"
-  local marker
-  marker=$(cat "${IPC}/orchestrator.reaped")
-  assert_match "marker records the verdict" "^verdict=not-listed$" "$marker"
-  assert_match "marker records the reap time" "^reaped_at=[0-9TZ:-]+$" "$marker"
-  assert_match "marker records the session's repo root" "^repo_root=/some/repo$" "$marker"
+  local marker="${IPC}/orchestrator.reaped"
+  assert_eq "marker records the verdict" "verdict=not-listed" "$(grep '^verdict=' "$marker")"
+  assert_match "marker records the reap time" '^reaped_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+    "$(grep '^reaped_at=' "$marker")"
+  assert_eq "marker records the session's repo root" "repo_root=/some/repo" \
+    "$(grep '^repo_root=' "$marker")"
 }
 
 @test "gc keeps a crashed record of a dead orchestrator" {
@@ -1549,6 +1550,11 @@ run_gc_in() {
 
 @test "gc sweep reclaims a kept record, its marker, and the session dir with the worktree" {
   mock_claude
+  # cleanup-worktree.sh derives its IPC dir from CEKERNEL_VAR_DIR
+  # (session-id.sh), not from the CEKERNEL_IPC_BASE test override: align
+  # the two so the sweep's cleanup reaches this session.
+  export CEKERNEL_IPC_BASE="${CEKERNEL_VAR_DIR}/ipc"
+  IPC="${CEKERNEL_IPC_BASE}/${SESSION}"
   make_sweep_repo 42
   make_dead_orch_session "$IPC" 42 "$GC_SUSPENDED_LINE" "$SWEEP_ROOT"
   mock_bin gh 'echo MERGED'
@@ -1556,5 +1562,11 @@ run_gc_in() {
   run_gc_in_repo
   assert_eq "gc exit 0" "0" "$status"
   assert_not_exists "worktree removed" "$SWEEP_WT"
-  assert_not_exists "session dir removed (records and marker gone)" "$IPC"
+  assert_not_exists "record removed" "${IPC}/worker-42.state"
+  assert_not_exists "marker removed with the last record" "${IPC}/orchestrator.reaped"
+
+  # cleanup-worktree.sh retains the lifecycle log for the orphan sweep,
+  # which ran before the worktree sweep: the next gc reclaims the dir.
+  run_gc_in_repo
+  assert_not_exists "session dir removed by the next gc" "$IPC"
 }

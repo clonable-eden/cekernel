@@ -870,6 +870,50 @@ cmd_gc() {
     return 0
   }
 
+  # ── Repo root of this gc run (#737, #671) ──
+  # Scopes the worktree sweep (step 5) and the release of kept records
+  # (step 4). Empty outside a git repo: nothing repo-scoped is released.
+  local gc_root=""
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    gc_root=$(resolve_repo_root)
+  fi
+
+  # ── Helper: is this record needed by a human resume? (#737) ──
+  # TERMINATED with cancelled:SUSPEND* (ADR-0023 human yield) or crashed*
+  # (orchctl recover → resume). Returns 0 when the record must be kept.
+  _gc_record_resumable() {
+    local line rest detail
+    line=$(cat "$1" 2>/dev/null) || return 1
+    [[ "${line%%:*}" == "TERMINATED" ]] || return 1
+    rest="${line#*:}"
+    detail="${rest:21}"   # skip the fixed 20-char ISO timestamp + ':'
+    [[ "$detail" == cancelled:SUSPEND* || "$detail" == crashed* ]]
+  }
+
+  _gc_session_has_resumable() {
+    local sf
+    for sf in "${1}"worker-*.state; do
+      [[ -f "$sf" ]] || continue
+      _gc_record_resumable "$sf" && return 0
+    done
+    return 1
+  }
+
+  # ── Helper: may a kept record be released? (#737) ──
+  # Only when it is verifiable that no worktree remains: the session's
+  # reaped marker names exactly this gc's repo root, and that repo has no
+  # .worktrees/issue/{N}-* — otherwise keep (ADR-0018: never reap on doubt).
+  _gc_record_releasable() {
+    local sdir="$1" issue="$2" marker="${1}orchestrator.reaped" marker_root wt
+    [[ -n "$gc_root" && -f "$marker" ]] || return 1
+    marker_root=$(sed -n 's/^repo_root=//p' "$marker" | head -n 1)
+    [[ -n "$marker_root" && "$marker_root" == "$gc_root" ]] || return 1
+    for wt in "${gc_root}/.worktrees/issue/${issue}-"*; do
+      [[ -e "$wt" ]] && return 1
+    done
+    return 0
+  }
+
   # ── 1. Collect active issues (state files across all sessions) ──
   # Build a set of active issue numbers per session for orphan detection.
   # ADR-0020 Phase 3+4: state files are the sole roster key (FIFOs removed).
@@ -1093,7 +1137,7 @@ cmd_gc() {
       local orch_legacy_pid_file="${session_dir}orchestrator.pid"
       [[ -f "$orch_sid_file" || -f "$orch_legacy_pid_file" ]] || continue
 
-      local orch_token=""
+      local orch_token="" orch_verdict=""
       if [[ -f "$orch_sid_file" ]]; then
         orch_token=$(tr -d '[:space:]' < "$orch_sid_file")
       fi
@@ -1102,7 +1146,6 @@ cmd_gc() {
       # (done/stopped/not-listed). A legacy pid file without a token is
       # always stale under v2.
       if [[ -n "$orch_token" ]]; then
-        local orch_verdict
         orch_verdict=$(claude_bg_token_verdict "$orch_token" 2>/dev/null) || true
         case "$orch_verdict" in
           done|stopped|not-listed) ;;  # verifiably dead — reap below
@@ -1143,6 +1186,28 @@ cmd_gc() {
         claude_bg_stop "$orch_token"
       fi
 
+      # Records a human resume needs outlive the orchestrator (#737,
+      # ADR-0023 Decision 4). Mark the session reaped so that orchctl
+      # resume knows it is dead once the token is gone, and so that step 4
+      # can tell which repo the records belong to. Written only when such
+      # records exist: otherwise the emptied dir is removed as before (#678).
+      if _gc_session_has_resumable "$session_dir"; then
+        local reaped_marker="${session_dir}orchestrator.reaped"
+        if [[ "$dry_run" -eq 1 ]]; then
+          echo "[dry-run] would write reaped marker: $reaped_marker" >&2
+        else
+          local reaped_root=""
+          if [[ -f "${session_dir}orchestrator.repo-root" ]]; then
+            reaped_root=$(head -n 1 "${session_dir}orchestrator.repo-root")
+          fi
+          {
+            printf 'verdict=%s\n' "${orch_verdict:-legacy-pid}"
+            printf 'reaped_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf 'repo_root=%s\n' "$reaped_root"
+          } > "$reaped_marker"
+        fi
+      fi
+
       # claude-session-id (prefix-less) is the pre-v2 legacy name of
       # orchestrator.claude-session-id — sweep it with the rest (#678).
       # orchestrator.settings.json is the merged --settings file written
@@ -1150,7 +1215,8 @@ cmd_gc() {
       for meta_file in "$orch_sid_file" "$orch_legacy_pid_file" \
         "${session_dir}orchestrator.spawned" "${session_dir}repo" \
         "${session_dir}claude-session-id" "${session_dir}env.sh" \
-        "${session_dir}orchestrator.settings.json"; do
+        "${session_dir}orchestrator.settings.json" \
+        "${session_dir}orchestrator.repo-root"; do
         if [[ -f "$meta_file" ]]; then
           if [[ "$dry_run" -eq 1 ]]; then
             echo "[dry-run] would remove stale metadata: $meta_file" >&2
@@ -1167,6 +1233,19 @@ cmd_gc() {
   if [[ -d "$IPC_BASE" ]]; then
     for session_dir in "$IPC_BASE"/*/; do
       [[ -d "$session_dir" ]] || continue
+
+      # Keep the records a human resume needs (#737) unless it is
+      # verifiable that their worktree is gone.
+      local kept_sf kept_issue
+      for kept_sf in "$session_dir"worker-*.state; do
+        [[ -f "$kept_sf" ]] || continue
+        _gc_record_resumable "$kept_sf" || continue
+        kept_issue=$(basename "$kept_sf")
+        kept_issue="${kept_issue#worker-}"
+        kept_issue="${kept_issue%.state}"
+        _gc_record_releasable "$session_dir" "$kept_issue" && continue
+        echo "${session_dir}:${kept_issue}" >> "$active_issues_file"
+      done
 
       _gc_clean_orphan_files "$session_dir" "worker-*.*"   "worker-"  "IPC file"
       # Reviewer files (#678): reviewers are subagents — never active
@@ -1186,6 +1265,32 @@ cmd_gc() {
 
         if [[ "$dry_run" -eq 0 ]]; then
           rmdir "${session_dir}logs" 2>/dev/null || true
+        fi
+      fi
+
+      # The reaped marker lives as long as the records it vouches for
+      # (#737): drop it with the last one so the dir can be removed (#678).
+      local reaped_marker="${session_dir}orchestrator.reaped"
+      if [[ -f "$reaped_marker" ]]; then
+        local marker_held=0 held_sf held_issue
+        for held_sf in "$session_dir"worker-*.state; do
+          [[ -f "$held_sf" ]] || continue
+          held_issue=$(basename "$held_sf")
+          held_issue="${held_issue#worker-}"
+          held_issue="${held_issue%.state}"
+          if [[ "$dry_run" -eq 0 ]] || \
+            grep -qxF "${session_dir}:${held_issue}" "$active_issues_file"; then
+            marker_held=1
+            break
+          fi
+        done
+        if [[ "$marker_held" -eq 0 ]]; then
+          if [[ "$dry_run" -eq 1 ]]; then
+            echo "[dry-run] would remove reaped marker: $reaped_marker" >&2
+          else
+            rm -f "$reaped_marker"
+          fi
+          cleaned=$((cleaned + 1))
         fi
       fi
 
@@ -1209,10 +1314,7 @@ cmd_gc() {
   # missing PR, a detached HEAD, or a failed gh query all preserve the
   # worktree and lock. Scoped to the repo containing the CWD (worktrees
   # are repo-local); outside a git repo this section is a no-op.
-  local sweep_root=""
-  if git rev-parse --show-toplevel >/dev/null 2>&1; then
-    sweep_root=$(resolve_repo_root)
-  fi
+  local sweep_root="$gc_root"
   if [[ -n "$sweep_root" && -d "${sweep_root}/.worktrees/issue" ]]; then
     local sweep_wt
     for sweep_wt in "${sweep_root}/.worktrees/issue"/*/; do
