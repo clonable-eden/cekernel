@@ -195,10 +195,7 @@ FULL_UUID="aaaa1111-2222-4333-8444-555566667777"
   local argv
   argv=$(cat "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log")
   assert_match "argv has --bg" "--bg" "$argv"
-  if [[ "$argv" == *"--bare"* ]]; then
-    echo "FAIL: --bare must not appear without API-key auth: ${argv}" >&2
-    return 1
-  fi
+  assert_not_match "--bare must not appear without API-key auth" "--bare" "$argv"
   assert_match "argv keeps --plugin-dir context" "--plugin-dir" "$argv"
 }
 
@@ -211,6 +208,13 @@ assert_no_spawn_err_left() {
   assert_eq "no stderr temp file left" "" "$left"
 }
 
+# assert_spawn_err_seen_by_claude — the stderr temp file existed in $TMPDIR
+# while claude --bg ran, so the cleanup assertion above is not vacuous (#758)
+assert_spawn_err_seen_by_claude() {
+  assert_match "stderr temp file was in TMPDIR during --bg" \
+    "cekernel-spawn-err\\." "$(cat "${MOCK_CLAUDE_STATE_DIR}/bg-tmpdir.log" 2>/dev/null)"
+}
+
 @test "spawn leaves no stderr temp file on success (#755)" {
   export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
   mock_claude_enqueue_short_id "aaaa1111"
@@ -219,6 +223,7 @@ assert_no_spawn_err_left() {
 
   run backend_spawn_worker 506 worker "$WORKTREE" "test prompt" worker
   assert_eq "spawn succeeds" "0" "$status"
+  assert_spawn_err_seen_by_claude
   assert_no_spawn_err_left "$TMPDIR"
 }
 

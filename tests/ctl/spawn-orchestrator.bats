@@ -273,11 +273,19 @@ assert_no_spawn_err_left() {
   assert_eq "no stderr temp file left" "" "$left"
 }
 
+# assert_spawn_err_seen_by_claude — the stderr temp file existed in $TMPDIR
+# while claude --bg ran, so the cleanup assertion above is not vacuous (#758)
+assert_spawn_err_seen_by_claude() {
+  assert_match "stderr temp file was in TMPDIR during --bg" \
+    "cekernel-spawn-err\\." "$(cat "${MOCK_CLAUDE_STATE_DIR}/bg-tmpdir.log" 2>/dev/null)"
+}
+
 @test "spawn leaves no stderr temp file on success (#753)" {
   export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
   enqueue_capture
   run_spawn "test prompt"
   assert_eq "spawn succeeds" "0" "$status"
+  assert_spawn_err_seen_by_claude
   assert_no_spawn_err_left "$TMPDIR"
 }
 

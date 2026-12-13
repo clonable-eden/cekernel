@@ -122,6 +122,9 @@
 #                 the environment a cold-started daemon would capture
 #                 (#688: spawn-time env scrubbing is behavior, so tests
 #                 assert on what the claude process actually saw)
+#   bg-tmpdir.log `ls -A "$TMPDIR"` observed by each `--bg` call, appended,
+#                 only when TMPDIR is set — lets tests see temp files the
+#                 caller created before invoking claude (#758)
 #   stop.log      one line per `stop <id>` call: the <id> argument
 #
 # Shim behavior:
@@ -171,6 +174,9 @@ else
     if [[ "$arg" == "--bg" ]]; then
       echo "$*" >> "$STATE_DIR/bg-argv.log"
       env >> "$STATE_DIR/bg-env.log"
+      if [[ -n "${TMPDIR:-}" ]]; then
+        ls -A "$TMPDIR" >> "$STATE_DIR/bg-tmpdir.log" 2>/dev/null || true
+      fi
       if [[ -f "$STATE_DIR/bg-fail" ]]; then
         echo "Workspace not trusted. Run claude once in this directory to accept the trust dialog." >&2
         exit 1
