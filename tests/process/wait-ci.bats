@@ -104,7 +104,7 @@ teardown() {
     echo "All checks were successful"
     exit 0
   '
-  export CEKERNEL_CI_REGISTER_GRACE=30
+  export CEKERNEL_CI_REGISTER_GRACE=4
 
   run bash "$WAIT_CI_SCRIPT" 223
   assert_eq "exits 0" "0" "$status"

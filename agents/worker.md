@@ -133,8 +133,10 @@ wait-ci.sh <pr-number>    # foreground, chunk-timeout: 540s (Bash tool safe)
 
 `wait-ci.sh` already waits for checks to register after `gh pr create`, so `no-checks` means none appeared at all. Decide from the repository:
 
-- No workflow under `.github/workflows/` runs on `pull_request` (or `push` to your branch): the repository has no CI for this PR. Proceed to Phase 4 and write `- **CI**: none (no checks registered)` in the Result comment, so the Reviewer and the human know nothing was verified by CI.
-- Such a workflow exists: CI should have started and did not. Do not treat this as passed. Post a Result comment (Status: failed, reason: CI did not start) and run `notify-complete.sh <issue-number> failed "CI did not start"`.
+- No workflow under `.github/workflows/` would start for this PR: the repository has no CI for it. Proceed to Phase 4 and write `- **CI**: none (no checks registered)` in the Result comment, so the Reviewer and the human know nothing was verified by CI.
+- A workflow would start for this PR, but none did: CI failed to start. Do not treat this as passed. Post a Result comment (Status: failed, reason: CI did not start) and run `notify-complete.sh <issue-number> failed "CI did not start"`.
+
+A workflow "would start" only if its `on:` triggers match this PR: `pull_request` / `pull_request_target` with the default or an `opened` / `synchronize` activity type (not only `closed`), or `push` to your branch; and any `branches:` / `paths:` filters match your base branch and changed files. When unsure, report failed: a human can tell a missing CI from a broken one, and a wrong pass merges unverified code.
 
 **Anti-pattern — do NOT**:
 - Poll `gh run view` or `gh pr checks` (without `--watch`) in a loop

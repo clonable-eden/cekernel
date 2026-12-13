@@ -18,8 +18,11 @@
 #     than the Bash tool's 600s hard limit to avoid SIGTERM.
 #     The Worker re-calls wait-ci.sh on a "watching" result.
 #   CEKERNEL_CI_REGISTER_GRACE — Seconds to wait for the first check to
-#     register before giving up with "no-checks" (default: 120). Counted
-#     within one invocation; a non-negative integer, else exit 1.
+#     register before giving up with "no-checks" (default: 120, lowered
+#     to CEKERNEL_CI_CHUNK_TIMEOUT - 1 when the chunk is shorter). Counted
+#     within one invocation, so a value set explicitly must be a
+#     non-negative integer shorter than the chunk, else exit 1 (a longer
+#     grace would return "watching" forever).
 #
 # Output (JSON to stdout):
 #   {"result":"passed","pr":<N>}     — All CI checks passed
@@ -36,11 +39,20 @@ set -euo pipefail
 
 PR_NUMBER="${1:?Usage: wait-ci.sh <pr-number>}"
 CHUNK_TIMEOUT="${CEKERNEL_CI_CHUNK_TIMEOUT:-540}"
-REGISTER_GRACE="${CEKERNEL_CI_REGISTER_GRACE:-120}"
+if [[ -n "${CEKERNEL_CI_REGISTER_GRACE:-}" ]]; then
+  REGISTER_GRACE="$CEKERNEL_CI_REGISTER_GRACE"
+else
+  REGISTER_GRACE=120
+  [[ "$CHUNK_TIMEOUT" -le "$REGISTER_GRACE" ]] && REGISTER_GRACE=$((CHUNK_TIMEOUT > 0 ? CHUNK_TIMEOUT - 1 : 0))
+fi
 REGISTER_POLL=3
 
 if [[ ! "$REGISTER_GRACE" =~ ^[0-9]+$ ]]; then
   echo "Error: CEKERNEL_CI_REGISTER_GRACE must be a non-negative integer (got '${REGISTER_GRACE}')" >&2
+  exit 1
+fi
+if [[ "$REGISTER_GRACE" -ge "$CHUNK_TIMEOUT" ]]; then
+  echo "Error: CEKERNEL_CI_REGISTER_GRACE (${REGISTER_GRACE}) must be shorter than CEKERNEL_CI_CHUNK_TIMEOUT (${CHUNK_TIMEOUT})" >&2
   exit 1
 fi
 
@@ -56,7 +68,11 @@ trap 'rm -f "$ERR_FILE"' EXIT
 ELAPSED=0
 tick() {
   if [[ $ELAPSED -ge $CHUNK_TIMEOUT ]]; then
-    [[ -n "${GH_PID:-}" ]] && { kill "$GH_PID" 2>/dev/null || true; wait "$GH_PID" 2>/dev/null || true; }
+    if [[ -n "${GH_PID:-}" ]]; then
+      kill "$GH_PID" 2>/dev/null || true
+      wait "$GH_PID" 2>/dev/null || true
+      cat "$ERR_FILE" >&2
+    fi
     result watching
   fi
   sleep 1
