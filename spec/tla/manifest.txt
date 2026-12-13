@@ -12,7 +12,7 @@
 holds     IssueLockFixed   IssueLockFixed.cfg                         0  -
 holds     IssueLockFixed   IssueLockFixedStale.cfg                    0  -
 holds     WorkerLifecycle  WorkerLifecycleFixed.cfg                   0  -
-holds     Preemption       PreemptionFix704.cfg                       0  -
+holds     Yield            Yield.cfg                                  0  -
 
 # Witnesses: the pre-fix design violates the property
 witness   IssueLock        IssueLock.cfg                              12 MutualExclusion
@@ -22,15 +22,17 @@ witness   WorkerLifecycle  WorkerLifecycleAttach.cfg                  12 NoResur
 witness   WorkerLifecycle  WorkerLifecycleAttachWithinLimit.cfg       12 WithinLimit
 witness   WorkerLifecycle  WorkerLifecycleAttachTerminatedIsFinal.cfg 13 TerminatedIsFinal
 witness   WorkerLifecycle  WorkerLifecycleAttachResultPreserved.cfg   13 ResultPreserved
-witness   Preemption       Preemption.cfg                             13 -   # SuspendedEventuallyResumes
-witness   Preemption       PreemptionFix700.cfg                       13 -   # EveryIssueResolved
 
 # Mutation witnesses: one fix element disabled by a model constant (#724)
 witness   IssueLockFixed   IssueLockFixedStaleNoGuardMutualExclusion.cfg   12 MutualExclusion
 witness   IssueLockFixed   IssueLockFixedStaleNoGuardLockNamesOwner.cfg    12 LockNamesOwner
 witness   IssueLockFixed   IssueLockFixedStaleNoRecheckMutualExclusion.cfg 12 MutualExclusion
 witness   IssueLockFixed   IssueLockFixedStaleNoRecheckLockNamesOwner.cfg  12 LockNamesOwner
-witness   Preemption       PreemptionFix704NoSlotGuard.cfg                 12 WithinLimit
-# The spawn.sh slot guard is the only fix element that protects WithinLimit:
-# removing StopVictim's Cleanup keeps the slot occupied, which blocks spawns
-# (a liveness failure), never over-subscribes them.
+witness   Yield            YieldNoSlotGuard.cfg                            12 WithinLimit
+witness   Yield            YieldNoHandover.cfg                             13 -   # SuspendedEventuallyResumes (#700)
+witness   Yield            YieldResumeFirst.cfg                            13 ResumeAfterQueue
+witness   Yield            YieldNoSuspendedCheck.cfg                       13 -   # EveryIssueResolved
+
+# Preemption.tla and its configs were removed: modelled behavior retired by
+# ADR-0023 (Orchestrator-initiated Preempt and its grace-and-stop path).
+# Yield.tla models the human-initiated suspend that replaces it (#740).
