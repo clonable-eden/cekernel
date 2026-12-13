@@ -53,13 +53,13 @@ OWN_METADATA=(
 # A session dir that already holds launch metadata belongs to an earlier
 # launch that may still be running (#749): writing env.sh would change
 # its environment, and the cleanup above would delete its files. Refuse
-# before the trap is armed, touching nothing; a new launch starts from
-# Step D (a fresh session dir).
+# before the trap is armed, touching nothing, and say that the earlier
+# Orchestrator may still be running so the caller does not relaunch.
 for _existing in "${OWN_METADATA[@]}" "${CEKERNEL_IPC_DIR}/orchestrator.claude-session-id"; do
   if [[ -e "$_existing" ]]; then
     echo "Error: ${CEKERNEL_IPC_DIR} already holds orchestrator metadata" \
-      "($(basename "$_existing")) from an earlier launch; start a new" \
-      "session (new CEKERNEL_SESSION_ID) instead of reusing it." >&2
+      "($(basename "$_existing")) from an earlier launch, whose Orchestrator" \
+      "may still be running. Check 'claude agents' before launching again." >&2
     exit 1
   fi
 done
