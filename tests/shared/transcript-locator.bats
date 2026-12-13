@@ -136,13 +136,51 @@ make_subagent() {
   assert_eq "exit 1" "1" "$status"
 }
 
-@test "locate_reviewer scans all subagent dirs when no orchestrator UUID is recorded" {
+@test "locate_reviewer scans the project's subagent dirs when no orchestrator UUID is recorded" {
   local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
   make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
 
-  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME" "-Users-t-repo"
   assert_eq "exit 0" "0" "$status"
   assert_eq "found by scan" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer scan ignores another repository's issue with the same number" {
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME" "-Users-t-repo"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only this repository's reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer derives the project from the current git repository" {
+  local repo="${BATS_TEST_TMPDIR}/work.d/repo"
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  local slug
+  slug=$(cd "$repo" && pwd -P | tr '/.' '--')
+  local sub="${CLAUDE_HOME}/projects/${slug}/${ORCH_UUID}/subagents"
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+
+  cd "$repo"
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the current repository's reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer does not scan other projects when the project cannot be determined" {
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+  mkdir -p "${BATS_TEST_TMPDIR}/nogit"
+
+  cd "${BATS_TEST_TMPDIR}/nogit"
+  GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR" run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
 }
 
 @test "locate_reviewer returns exit 1 when no Reviewer transcript exists" {
