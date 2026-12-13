@@ -8,7 +8,8 @@
 # Contract:
 #   - Runs `gh pr checks <pr> --watch` in foreground
 #   - Self-limits to CEKERNEL_CI_CHUNK_TIMEOUT (default: 540s)
-#   - Returns JSON: {"result":"passed|failed|watching", ...}
+#   - Waits up to CEKERNEL_CI_REGISTER_GRACE for checks to register (#768)
+#   - Returns JSON: {"result":"passed|failed|watching|no-checks", ...}
 #   - Exit 0 for all results (caller inspects JSON)
 
 load '../helpers/assertions'

@@ -124,11 +124,17 @@ On entry, load the env profile (reads `CEKERNEL_CI_MAX_RETRIES` etc.; `CEKERNEL_
 ```bash
 source load-env.sh
 wait-ci.sh <pr-number>    # foreground, chunk-timeout: 540s (Bash tool safe)
-# Result JSON: {"result":"passed|failed|watching", "pr":<N>}
+# Result JSON: {"result":"passed|failed|watching|no-checks", "pr":<N>}
 # - "passed"  → CI green, proceed to Phase 4
 # - "failed"  → read `gh pr checks`, fix, push, re-invoke wait-ci.sh
 # - "watching" → chunk timeout expired, re-invoke wait-ci.sh (NOT an error)
+# - "no-checks" → no check registered within CEKERNEL_CI_REGISTER_GRACE (see below)
 ```
+
+`wait-ci.sh` already waits for checks to register after `gh pr create`, so `no-checks` means none appeared at all. Decide from the repository:
+
+- No workflow under `.github/workflows/` runs on `pull_request` (or `push` to your branch): the repository has no CI for this PR. Proceed to Phase 4 and write `- **CI**: none (no checks registered)` in the Result comment, so the Reviewer and the human know nothing was verified by CI.
+- Such a workflow exists: CI should have started and did not. Do not treat this as passed. Post a Result comment (Status: failed, reason: CI did not start) and run `notify-complete.sh <issue-number> failed "CI did not start"`.
 
 **Anti-pattern — do NOT**:
 - Poll `gh run view` or `gh pr checks` (without `--watch`) in a loop
