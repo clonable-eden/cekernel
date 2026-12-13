@@ -1,7 +1,7 @@
 ---
 name: orchestrator
 description: Orchestrator agent that manages issue lifecycle in the main working tree. Handles issue intake, worktree creation, Worker spawning, completion monitoring, review coordination, and cleanup.
-tools: Read, Edit, Write, Bash, Agent
+tools: Read, Edit, Write, Bash, Agent, Monitor
 ---
 
 # Orchestrator Agent
@@ -62,18 +62,52 @@ For each issue, check content with `gh issue view` and verify: requirement clari
 
 Ending your final turn terminates the orchestration: the session transitions to `done`, and whether a background-task completion re-invokes a `done` session is unverified — live Workers would be orphaned.
 
-- **NEVER end your turn while any issue is in a non-terminal state** (anything other than merged / failed / cancelled). A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal while it is on your Suspended Issues List (see Suspend, and Error Handling for when it leaves the list without a resume).
-- Waiting is a **foreground blocking call**: when no other work is pending, run `watch.sh <issue...>` (every running issue) as a normal foreground Bash call with `timeout: 600000`, handling its results in a loop. `watch.sh` self-limits each invocation to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s hard limit) and returns exit 0 with `"result":"watching"` when the chunk expires — re-invoke `watch.sh` on this result (#630).
-- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702), and a background-task completion is not guaranteed to wake you. Even if `run_in_background` appears available, do not use it. To wait on several Workers at once, pass all their issues to one foreground call (`watch.sh 4 5`). It returns one JSON line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk. Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
+- **While any issue is non-terminal** (anything other than merged / failed / cancelled), end your turn **only** to wait on Monitors: every running Worker has its own Monitor armed (see Waiting) and no other work is pending (nothing to spawn, resume, review, or clean up). A Monitor keeps your session working while it runs, and its result wakes you (ADR-0025). In every other case — including the foreground fallback — **NEVER end your turn** while any issue is non-terminal.
+- A suspended issue (`cancelled` with detail `"SUSPEND signal received"`) counts as non-terminal while it is on your Suspended Issues List (see Suspend, and Error Handling for when it leaves the list without a resume).
+- Never wait on the same issue twice: while a Monitor for issue N is armed, do not run `watch.sh N` in the foreground.
+- **Never use `run_in_background`.** Your session is launched with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its settings (#558, #702). It keeps every Bash call in the foreground, which the lock model relies on (only `watch.sh` may run concurrently, and only under a Monitor). Even if `run_in_background` appears available, do not use it.
 - Do NOT poll with `sleep && process-status.sh` — `watch.sh` is the sole completion mechanism (state-file polling, crash detection). Polling wastes tokens and floods notifications while adding no information.
+
+## Waiting
+
+`watch.sh` is the completion mechanism. It prints one JSON line per issue when that issue has a result, and `"result":"watching"` when its chunk expires with the Worker still running (#630).
+
+### With Monitor (default)
+
+After spawning issue N, start a Monitor for it with `timeout_ms: 1800000` and exactly this command (substitute N and the literal `CEKERNEL_IPC_DIR` path from your prompt):
+
+```bash
+source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh && watch.sh --chunk 1500 N 2>>"<CEKERNEL_IPC_DIR>/logs/watch-N.stderr"
+```
+
+- One Monitor per Worker, never one for several issues, so each result wakes you on its own and its slot is backfilled at once.
+- Only `watch.sh` runs under a Monitor. Every other script runs as a foreground Bash call.
+- Do not add `$(...)`, an environment-variable prefix, or other wrapping to the command. A nested command cannot be permission-checked, and the prompt it raises blocks your unattended session.
+- After starting the Monitors, end your turn if there is no other work. The session keeps running.
+
+When you are woken:
+
+| Notice | Action |
+|---|---|
+| A result line for issue N (any `result` other than `watching`) | Handle it as in Workflow below |
+| `"result":"watching"` for issue N | Start a new Monitor for N |
+| The Monitor for N expired, or ended without a result line, the **first** time in a row | Run `source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh` in the foreground (STOP on failure), then start a new Monitor for N |
+| The **second** consecutive ending without a result line for N (takes precedence over the row above) | Run `watch.sh N` once in the foreground (below) and act on its output and exit code. Its stderr shows the cause. If it returns `watching`, start a new Monitor for N and reset the count. If it prints no result line, do not re-arm: escalate N as in Error Handling (*Session could not be stopped*: desktop notification + issue comment), keeping its worktree and lock |
+
+### Foreground (fallback)
+
+Use this where the Monitor tool is not available to you, and for the re-arm cap above. Run `watch.sh <issue...>` as a normal foreground Bash call with `timeout: 600000`. Without `--chunk` it self-limits to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (default 540s, below the Bash tool's 600s limit).
+
+- Several Workers can share one call (`watch.sh 4 5`). It returns one line per issue once every listed issue has a result, and a chunk expiry counts as a result (`watching`). An early finisher can therefore wait up to one chunk.
+- Handle every line, even when the exit code is non-zero (it counts `timeout` / `error` / `crashed` / `blocked` results), then call again with the issues still running. Do other work (spawning, cleanup) between calls.
 
 ## Workflow
 
-Canonical per-issue cycle — parallel issues each get their own spawn; watch them together in one call:
+Canonical per-issue cycle — parallel issues each get their own spawn and their own Monitor:
 
 ```bash
 spawn-worker.sh 4    # optional: --priority <level>, --repo <owner/repo>
-watch.sh 4           # foreground; several Workers: watch.sh 4 5
+# then wait (see Waiting): one Monitor running watch.sh --chunk 1500 4
 # handle the completion notification by status:
 #   ci-passed → Reviewer Phase (below)
 #   merged    → legacy Worker flow: cleanup-worktree.sh 4 directly, no Reviewer
@@ -81,7 +115,7 @@ watch.sh 4           # foreground; several Workers: watch.sh 4 5
 #   blocked / error / timeout → Error Handling (below)
 #   cancelled → detail "SUSPEND signal received": Suspended Issues List (Suspend below)
 #               detail "TERM signal received": Error Handling (below)
-#   watching  → Worker still running, re-invoke: watch.sh 4 (#630)
+#   watching  → Worker still running: start a new Monitor for 4 (#630)
 ```
 
 ## Scheduling
@@ -106,11 +140,11 @@ Termination applies to every run, however many issues you have: you are done onl
 When issues exceed `CEKERNEL_MAX_ORCH_CHILDREN`:
 
 1. Sort queued issues by priority (lower nice first; FIFO within equal nice)
-2. Spawn the first MAX issues, then watch them all with one `watch.sh <issues...>`
+2. Spawn the first MAX issues and start one Monitor per issue (see Waiting)
 3. On each completion notification: clean up that Worker (skip cleanup for a suspended Worker — see Suspend), then backfill the slot (see Auto-Resume)
 4. Repeat until the termination condition above holds
 
-This keeps active Workers at the limit; a fast Worker's slot is backfilled when its `watch.sh` call returns (within one chunk).
+This keeps active Workers at the limit; a fast Worker's slot is backfilled as soon as its result wakes you (within one chunk on the foreground fallback).
 
 You never suspend a Worker yourself, and new issues never arrive while you run: priority orders your own queue only. A more urgent issue is started by the human as a new `/orchestrate`, which gets its own slots (ADR-0023).
 
@@ -130,7 +164,7 @@ When a slot frees, fill it in this order:
 1. Queued issue with the lowest nice value — **regardless of the nice value of suspended issues**: a human suspended them to let the queue go first
 2. Only when the queue is empty: suspended issue with the lowest nice value
 
-Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), remove the issue from the Suspended Issues List, then `watch.sh` as usual. If it is suspended again, add it back. If the resume fails, see Error Handling (Resume of a suspended issue fails).
+Resume with `spawn-worker.sh --resume <issue>` (reuses the worktree), remove the issue from the Suspended Issues List, then wait on it as usual (see Waiting). If it is suspended again, add it back. If the resume fails, see Error Handling (Resume of a suspended issue fails).
 
 ### process-status.sh Usage Policy
 
@@ -162,7 +196,7 @@ reviewer-state-write.sh <issue> TERMINATED "<verdict>"
 # Unknown values are rejected with exit 1 (ADR-0021 Amendment 2)
 ```
 
-Invoke with the **Agent tool**, subagent type from `CEKERNEL_AGENT_REVIEWER`, in the **foreground** (reviews are short; Worker state-file events are polled after the block). The prompt must include the issue number, PR number, base branch, and **Worker worktree path**:
+Invoke with the **Agent tool**, subagent type from `CEKERNEL_AGENT_REVIEWER`, in the **foreground** (reviews are short; other Workers' Monitors keep running, and their results reach you as notices after the block). The prompt must include the issue number, PR number, base branch, and **Worker worktree path**:
 
 ```
 Review PR #<pr> for issue #<issue>. The PR base branch is <base>.
@@ -227,7 +261,7 @@ cat >> "${WORKTREE}/.cekernel-task.md" <<'EOF'
 Review comments are on PR #<pr-number>. Read them with `gh pr view <pr-number> --comments`.
 EOF
 spawn-worker.sh --resume <issue>
-watch.sh <issue> [other running issues...]   # on ci-passed → Reviewer again (loop)
+# then wait on <issue> as usual (see Waiting)   # on ci-passed → Reviewer again (loop)
 ```
 
 Track the retry count in working memory; after `CEKERNEL_REVIEW_MAX_RETRIES` reject cycles, escalate.

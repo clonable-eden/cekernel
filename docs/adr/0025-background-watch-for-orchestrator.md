@@ -146,13 +146,15 @@ an event.
      positive integer is a usage error (exit 1).
    - A parent-liveness check at the top of each `watch_one` loop
      iteration, after each external call, and before each state write.
-     - It compares `kill -0` against the parent PID, saved before the
-       fork.
+     - It asks `kill -0` about the parent PID, saved before the fork.
+       `ps` then treats a zombie parent (SIGKILLed, not yet reaped) as
+       gone. Where `ps` is missing or fails, only that zombie case is
+       lost; the parent is never taken as gone by mistake (#763).
      - A child whose parent is gone exits without writing anything.
      - This works for any signal, SIGKILL included.
    - A TERM/INT/HUP trap. It stops the children, removes `RESULT_DIR`,
-     and exits 143. Without the `exit`, the interrupted `wait` would
-     fall through and print partial results.
+     and exits 128+signal (143 for TERM). Without the `exit`, the
+     interrupted `wait` would fall through and print partial results.
 
    The state-file protocol, the verdict handling, and the result format
    do not change.
@@ -164,6 +166,12 @@ an event.
    - **Phase 1** (items 1–6) merges only after dogfooding a real
      Orchestrator in a foreign repo via `--plugin-dir`, covering the
      unverified points below.
+     - *Amended at merge (#675):* the dogfood ran an Orchestrator-
+       configured `--bg` session, not a full Orchestrator with Workers.
+       The dogfood environment could not reach a foreign GitHub repo. With the foreground
+       procedure kept as the fallback, Phase 1 merged on that evidence.
+       A full Orchestrator run moves to Phase 2. Results are under
+       *Platform Constraints*.
    - The same PR updates `docs/claude-code-constraints.md` (Background
      Tasks) and `orchestrator.md` (Turn Lifetime), so docs and code
      agree.
@@ -210,27 +218,42 @@ Observed on v2.1.346:
   env-vars docs and on probe 3 in #675, which is the primary evidence if
   the docs' wording changes.
 
+Phase 1 dogfood (2026-12-13, v2.1.346). The setup was a `--bg` session
+in a foreign directory with `--plugin-dir`, the flag set through
+`--settings`, and the item 2 command exactly as written. A fake Worker's
+state file was driven by hand.
+
+- **`timeout_ms: 1800000` was accepted** ("timeout 30m"). The Monitor
+  was still running at 11 minutes, so the `-p` 10-minute cap did not
+  apply.
+- **The result line woke the session** about one second after the state
+  file turned `TERMINATED`. The notice read `stream ended; event:
+  {"issue":9001,"result":"merged",...}`.
+- **`watch.sh`'s stderr stayed in the log file.** Only the result line
+  reached the session.
+- **The command ran without a permission prompt** under allow rules for
+  `source`, `verify-env.sh` and `watch.sh`. A Monitor command follows
+  the same rules as the Orchestrator's Bash calls.
+- **A nested command (`$(...)`) raised a permission prompt** and left
+  the session `blocked`. `orchestrator.md` forbids wrapping the Monitor
+  command.
+- **Monitor is available to `--agent cekernel:orchestrator` under
+  `--plugin-dir` only when `tools` lists it** (checked with and without).
+
 The Background Tasks section of `docs/claude-code-constraints.md` marks
 these Evolving. They must be re-checked when the CLI changes how
 Monitor or `--bg` sessions work.
 
 Not yet verified (Phase 1 dogfood items):
 
-- **the Monitor deadline in a `--bg` session**
-  - The [tools reference](https://code.claude.com/docs/en/tools-reference)
-    gives "at most 30 minutes, and at most 10 minutes in a
-    non-interactive run given a single prompt with `-p`" without saying
-    which applies to `--bg`. Probe 3 ran only 90 seconds.
-  - Phase 1 checks that `timeout_ms: 1800000` is accepted and that a
-    Monitor running past 10 minutes is not killed.
-  - If `--bg` turns out to be capped at 10 minutes, the chunk drops below
-    600s (for example 540, today's foreground value). Wakes per hour
-    then match today's, and only the backfill gain remains.
-
-- the item 2 command running without a permission prompt, in both local
-  and plugin mode
+- whether the full 30 minutes is honored under `--bg` (the dogfood
+  showed only that 11 minutes is). If a cap below 25 minutes appears,
+  the chunk drops below it (for example 540, today's foreground value).
+  Wakes per hour then match today's, and only the backfill gain remains.
+- the item 2 command in local (non-plugin) mode
 - a `verify-env.sh` failure inside the Monitor waking the Orchestrator
-- whether stderr lines become events (item 2 redirects them either way)
+- whether unredirected stderr lines become events (item 2 redirects
+  `watch.sh`'s either way)
 - which signal the deadline sends and whether it reaches the process
   group. Item 5's liveness check covers any signal, except for a single
   in-flight call.
@@ -239,8 +262,6 @@ Not yet verified (Phase 1 dogfood items):
   runs
 - the monitor-expiry notice re-invoking the session
 - behavior across a daemon restart
-- Monitor availability in plugin mode (`--plugin-dir`) through the
-  agent's `tools` list
 - a real Orchestrator model ending its turn rather than polling
 
 ## Alternatives Considered
