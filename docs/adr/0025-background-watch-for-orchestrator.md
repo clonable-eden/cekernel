@@ -63,17 +63,38 @@ an event.
    guarantees above stay as they are. Nothing in `spawn.sh`, the
    Reviewer contract, or the formal model changes.
 2. **The Orchestrator waits with one Monitor per Worker.**
-   - After spawning issue N, it starts a Monitor whose command is
-     `CEKERNEL_WATCH_CHUNK_TIMEOUT=1500 watch.sh N`, with
-     `timeout_ms: 1800000`, and ends its turn.
-   - `watch.sh` prints result JSON on stdout and progress on stderr, so
-     the one event per call is the result line.
-   - The chunk (25 min) is below the Monitor's maximum deadline
-     (30 min). `watch.sh` therefore returns `watching` before the
-     monitor expires.
-   - On `watching`, or on a monitor-expiry notice with no result line,
-     the Orchestrator starts a new Monitor for that issue. On any other
-     result it proceeds as today.
+   - After spawning issue N, it starts a Monitor with
+     `timeout_ms: 1800000` and the command below, then ends its turn:
+
+     ```bash
+     source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh \
+       && watch.sh --chunk 1500 N 2>>"<CEKERNEL_IPC_DIR>/logs/watch-N.stderr"
+     ```
+
+   - The command needs `env.sh` like every Bash call
+     (`orchestrator.md` startup checklist). Without it, `watch.sh`
+     resolves a fresh session ID, finds no state file, and returns
+     `watching` forever without failing.
+     - `verify-env.sh` prints nothing on success, so it adds no event.
+     - On failure it exits 1 with no stdout.
+   - stderr is redirected to a log file, so only `watch.sh`'s result
+     JSON on stdout can become an event. The docs say a Monitor feeds
+     back "each output line" without saying whether stderr counts.
+   - `--chunk` is a new `watch.sh` flag (item 5). It replaces an
+     environment-variable prefix, which an allow rule may not match.
+     The permission docs say an allow rule "matches past only certain
+     known-safe variables".
+   - The chunk (25 min) is meant to end before the Monitor's 30-minute
+     deadline. It is not a guarantee. `watch.sh` counts sleep time
+     only, and slow `claude agents` calls stretch a chunk in wall-clock
+     time.
+   - **Waking:**
+     - On a result line, the Orchestrator acts on the result.
+     - On `watching`, on a monitor-expiry notice, or on the Monitor
+       ending without a result line, it starts a new Monitor for that
+       issue. A `verify-env.sh` failure ends the Monitor with no result
+       line. The Orchestrator then runs `verify-env.sh` in the
+       foreground and stops on failure, as today.
 3. **One Monitor per Worker, not one per batch.** Each Worker's result
    wakes the Orchestrator on its own, so a slot is backfilled as soon as
    its Worker finishes.
@@ -82,8 +103,12 @@ an event.
    subagents.
    - What newly runs concurrently is a set of per-issue watches alongside
      the Orchestrator's foreground calls.
-   - The Orchestrator acts on issue N only after N's watch has returned,
+   - The Orchestrator acts on issue N only after N's watch has stopped,
      so a watch and a foreground action never target the same issue.
+     "Stopped" has to include the case where the Monitor deadline kills
+     the watch. `watch.sh` runs one child per issue (`watch_one &`), and
+     the docs do not say whether the deadline kills the whole process
+     group. Item 5 therefore makes `watch.sh` stop its children itself.
    - Each watch writes only its own issue's files:
      - the state file (`TERMINATED` for `crashed` / `blocked`)
      - its `logs/worker-N.log` lines
@@ -93,12 +118,20 @@ an event.
      guard never admits more Workers than the limit.
    - `spawn.sh` itself still never runs concurrently, so Hypotheses A
      and H stay unreachable.
-5. **`agents/orchestrator.md` gains `Monitor` in `tools`** and a
+5. **`watch.sh` gets two small changes, both under TDD.**
+   - A `--chunk <seconds>` flag. It overrides
+     `CEKERNEL_WATCH_CHUNK_TIMEOUT` for one call.
+   - A TERM/INT/HUP trap that stops its `watch_one` children before it
+     exits, so no orphaned watcher outlives a killed call.
+
+   The state-file protocol, the verdict handling, and the result format
+   do not change.
+6. **`agents/orchestrator.md` gains `Monitor` in `tools`** and a
    procedure for waiting with it. The foreground chunk procedure stays
    as the fallback. It applies wherever Monitor is unavailable: the tool
    missing from the session, or bare mode, which is unverified.
-6. **Rollout.**
-   - **Phase 1** (items 1–5) merges only after dogfooding a real
+7. **Rollout.**
+   - **Phase 1** (items 1–6) merges only after dogfooding a real
      Orchestrator in a foreign repo via `--plugin-dir`, covering the
      unverified points below.
    - The same PR updates `docs/claude-code-constraints.md` (Background
@@ -111,9 +144,9 @@ an event.
 
 > Rule of Parsimony: "Write a big program only when it is clear by demonstration that nothing else will do."
 
-No new process, state file, lock, or script change. `watch.sh` is
-reused as the event source. The change is Orchestrator configuration
-and instructions.
+No new process, state file, or lock. `watch.sh` is reused as the event
+source. Its only changes are a flag and a cleanup trap (item 5). The
+rest is Orchestrator configuration and instructions.
 
 > Rule of Economy: "Programmer time is expensive; conserve it in preference to machine time."
 
@@ -141,8 +174,14 @@ Observed on v2.1.346:
 - **The session is `busy/working` while it waits** (verdict `alive`), so
   `orchctl` and the scheduler do not mistake a waiting Orchestrator for
   a finished one.
-- **The Monitor deadline is capped at 30 minutes.** Item 2 sizes the
-  chunk below it.
+- **The Monitor deadline is capped at 30 minutes** in a `--bg` session.
+  The [tools reference](https://code.claude.com/docs/en/tools-reference)
+  caps it at 10 minutes for a non-interactive `-p` run. Item 2 assumes
+  the Orchestrator runs under `--bg`, as `spawn-orchestrator.sh`
+  launches it. A future `-p` path would need a chunk below 600s.
+- **Monitor stays available with the flag set.** This rests on the
+  env-vars docs and on probe 3 in #675, which is the primary evidence if
+  the docs' wording changes.
 
 The Background Tasks section of `docs/claude-code-constraints.md` marks
 these Evolving. They must be re-checked when the CLI changes how
@@ -150,6 +189,12 @@ Monitor or `--bg` sessions work.
 
 Not yet verified (Phase 1 dogfood items):
 
+- the item 2 command running without a permission prompt, in both local
+  and plugin mode
+- a `verify-env.sh` failure inside the Monitor waking the Orchestrator
+- whether stderr lines become events (item 2 redirects them either way)
+- whether the deadline kills the whole process tree (item 5 makes this
+  moot)
 - several Monitors delivering events close together
 - an event arriving mid-turn, for example while the Reviewer subagent
   runs
@@ -192,7 +237,7 @@ one background task each, bounded by `CEKERNEL_MAX_PROCESSES`. Rejected.
 ### Alternative: Keep the foreground chunk loop only
 
 Zero risk, but it keeps the cost that #675 is about. It remains as the
-fallback (item 5) rather than the default.
+fallback (item 6) rather than the default.
 
 ## Consequences
 
@@ -202,8 +247,9 @@ fallback (item 5) rather than the default.
 - Slots are backfilled as soon as a Worker finishes.
 - Every guarantee that rests on the flag (sequential spawns, foreground
   Reviewer, no auto-detach) is kept unchanged.
-- `watch.sh`, the state-file protocol (ADR-0020) and the backend verdict
-  (ADR-0018) are unchanged.
+- The state-file protocol (ADR-0020) and the backend verdict (ADR-0018)
+  are unchanged. `watch.sh` keeps its result format, and gains only a
+  flag and a cleanup trap.
 
 ### Negative
 
@@ -219,7 +265,7 @@ fallback (item 5) rather than the default.
     Phase 3.
 - **Dependence on Evolving platform behavior.** Monitor re-invocation is
   an observation of v2.1.346, not a documented contract. The fallback in
-  item 5 limits the cost of a change.
+  item 6 limits the cost of a change.
 - **Concurrency inside one Orchestrator session becomes possible.** It is
   confined to per-issue watches (item 4). Any future script the
   Orchestrator runs under a Monitor must be checked against the same
