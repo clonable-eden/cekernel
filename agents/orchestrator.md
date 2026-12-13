@@ -80,7 +80,7 @@ After spawning issue N, start a Monitor for it with `timeout_ms: 1800000` and ex
 source "<CEKERNEL_IPC_DIR>/env.sh" && verify-env.sh && watch.sh --chunk 1500 N 2>>"<CEKERNEL_IPC_DIR>/logs/watch-N.stderr"
 ```
 
-- One Monitor per Worker, never one for several issues, so each result wakes you on its own and its slot is backfilled at once.
+- One Monitor per Worker, never one for several issues, so each result wakes you on its own and its slot is backfilled without waiting for the other Workers (see Queuing for the order).
 - Only `watch.sh` runs under a Monitor. Every other script runs as a foreground Bash call.
 - Do not add `$(...)`, an environment-variable prefix, or other wrapping to the command. A nested command cannot be permission-checked, and the prompt it raises blocks your unattended session.
 - After starting the Monitors, end your turn if there is no other work. The session keeps running.
@@ -141,10 +141,10 @@ When issues exceed `CEKERNEL_MAX_ORCH_CHILDREN`:
 
 1. Sort queued issues by priority (lower nice first; FIFO within equal nice)
 2. Spawn the first MAX issues and start one Monitor per issue (see Waiting)
-3. On each completion notification: clean up that Worker (skip cleanup for a suspended Worker — see Suspend), then backfill the slot (see Auto-Resume)
+3. On each completion notification: finish handling that issue first — for `ci-passed`, run the Reviewer Phase and act on its verdict (cleanup on approved, the re-spawn on changes-requested); skip cleanup for a suspended Worker (see Suspend). Only then backfill the slot (see Auto-Resume). A changes-requested re-spawn (`spawn-worker.sh --resume`) is subject to the same slot limit, so backfilling earlier would leave it no slot (exit 2)
 4. Repeat until the termination condition above holds
 
-This keeps active Workers at the limit; a fast Worker's slot is backfilled as soon as its result wakes you (within one chunk on the foreground fallback).
+This keeps active Workers at the limit; a fast Worker's slot is backfilled as soon as its result wakes you and that issue is handled (the result itself arrives within one chunk on the foreground fallback).
 
 You never suspend a Worker yourself, and new issues never arrive while you run: priority orders your own queue only. A more urgent issue is started by the human as a new `/orchestrate`, which gets its own slots (ADR-0023).
 

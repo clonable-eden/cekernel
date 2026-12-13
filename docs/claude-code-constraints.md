@@ -117,6 +117,13 @@ the spawned process's environment keeps Bash calls truly in the foreground.
     blocks an unattended session.
   - An agent gets Monitor only when its `tools` frontmatter lists it.
     Verified for `--agent cekernel:orchestrator` under `--plugin-dir`.
+  - In one real Orchestrator run (ADR-0025 Phase 2 S3, #766), a
+    `watch.sh --chunk 1500` Monitor ended with `watching` about 25 minutes
+    in, before the 30-minute deadline, and the Orchestrator re-armed it.
+    Whether the deadline itself is honored under `--bg`, and whether its
+    expiry notice wakes the session, remain unobserved.
+  - A Monitor is part of its session and dies with it, for example
+    after a transient daemon's stop (see Background Agent Sessions below).
   - Without the flag, a background Bash completion also re-invoked a
     session whose turn had ended (#675 probe 1). The flag stays for the
     reasons in ADR-0025: sequential scripts, foreground Reviewer, no
@@ -339,6 +346,30 @@ Verified 2026-07-07 (31-minute busy probe, session `cada4872`):
   approximation) successfully auto-started the daemon and spawned a
   session. Real launchd/crontab verification remains for Phase 3.
 - **Retention**: `agents --json --all` still listed sessions ~3 weeks old.
+
+Verified 2026-12-13 (v2.1.346, ADR-0025 Phase 2 S4, #766):
+- **On a transient daemon (`origin=transient`, started on demand by
+  `claude --bg`, hence `--any`), `claude daemon stop --keep-workers --any`
+  ended every `--bg` session about 60 seconds later.** Seen twice: the
+  #766 dogfood and a three-session isolation. The daemon itself exits
+  within 10 seconds.
+  Its sessions die 50–70 seconds after the stop, whatever their state:
+  - working, including one waiting on a Monitor;
+  - blocked on a permission prompt;
+  - idle (`done`).
+  A Monitor's command (`watch.sh`) dies with its session. `--keep-workers`
+  did not keep them, and no new daemon started.
+  - Why about 60 seconds is not known. Candidates: `--keep-workers`
+    combined with a transient daemon, a fixed grace period, or the absence
+    of a successor daemon.
+  - A non-transient (installed) daemon was not tested.
+- **Dead sessions are absent from a later `claude agents --json`**, so the
+  ADR-0018 verdict for their tokens is `not-listed`. `orchctl gc` treats
+  them as verifiably dead: their Workers are recorded as
+  `TERMINATED:…:crashed:detected-by-gc`, and the Orchestrator session gets
+  `orchestrator.reaped`, which keeps the records `orchctl resume` needs.
+- Nothing inside a session survives this. Recovery after a daemon stop
+  is external (`orchctl gc`, then `orchctl resume`).
 
 Verified 2026-07-07 (Phase 1 probe, #546, session `971e554a`):
 - **`--bg --bare` with a prompt composes without warnings** (unlike the
