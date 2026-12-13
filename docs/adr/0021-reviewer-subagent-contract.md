@@ -361,13 +361,20 @@ SECURITY WARNING check looked only there.
 **Change** (`agents/orchestrator.md`, Reviewer Phase):
 
 - The verdict is the final line of the Reviewer's report, wherever it
-  arrives. A pointer-only tool result is not a missing verdict; the
-  escalation for "no recognizable verdict" applies only when no report
-  arrives.
+  arrives. A pointer-only tool result is not a missing verdict. The report
+  counts as missing when the Agent call has returned and no hand-back from
+  that agent is in context; the Orchestrator then escalates without
+  waiting or polling. The docs do not say what arrives when the classifier
+  blocks a hand-back, so a denial or block note in its place is escalated
+  as an unrecognized SECURITY WARNING.
 - The SECURITY WARNING check covers both the tool result and the hand-back
   message, with any harness notes around them. The docs name no SECURITY
   WARNING label, so where one attaches under hand-back is unverified;
-  checking both keeps Decision 3's fail-safe either way.
+  checking both keeps Decision 3's fail-safe either way. Known false
+  positive: the hand-back body is the report itself, so a review that
+  quotes a marker such as `[Self-Approval]` (likely when reviewing
+  cekernel's own ADRs and docs) escalates. This errs on the safe side and
+  is accepted.
 - The documented output-scan marker (`[harness: subagent output matched
   instruction-shaped pattern(s): …]`) is not a SECURITY WARNING. It flags
   tag- or flag-shaped text without judging it, and reviews of cekernel's

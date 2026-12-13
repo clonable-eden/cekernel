@@ -175,14 +175,16 @@ Known characteristics:
   reads only `This agent's report was delivered to you as a message from
   "<agent-id>" (its SubagentHandback call). Read it there; it is not
   repeated here.`, and the report arrives as a separate hand-back message.
-  No setting disables or forces it.
+  The docs name no setting that disables or forces it.
 - **Output scanning** ([sub-agents](https://code.claude.com/docs/en/sub-agents),
-  "Subagent output scanning"): a report that imitates control tags or
-  mentions `bypassPermissions` / `--dangerously-skip-permissions` gets a
-  line starting `[harness: subagent output matched instruction-shaped
-  pattern(s):`, and the tags are neutralized; the scan "never removes or
+  "Subagent output scanning"): a report that imitates control tags, has
+  lines starting `Human:` / `Assistant:`, or mentions `bypassPermissions` /
+  `--dangerously-skip-permissions` gets a line starting `[harness: subagent
+  output matched instruction-shaped pattern(s):` prepended to it, and the
+  tags are neutralized; the scan "never removes or
   rewords anything". Observed on the hand-back message, not the tool
-  result. The docs name no "SECURITY WARNING" label, so where such a
+  result, where the harness also nests the whole report, indented, under a
+  `[Subagent hand-back]` header. The docs name no "SECURITY WARNING" label, so where such a
   classifier note attaches under hand-back is unverified (#769).
 - Subagent context windows are independent (no shared memory)
 
