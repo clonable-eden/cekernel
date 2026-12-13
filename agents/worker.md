@@ -124,11 +124,19 @@ On entry, load the env profile (reads `CEKERNEL_CI_MAX_RETRIES` etc.; `CEKERNEL_
 ```bash
 source load-env.sh
 wait-ci.sh <pr-number>    # foreground, chunk-timeout: 540s (Bash tool safe)
-# Result JSON: {"result":"passed|failed|watching", "pr":<N>}
+# Result JSON: {"result":"passed|failed|watching|no-checks", "pr":<N>}
 # - "passed"  → CI green, proceed to Phase 4
 # - "failed"  → read `gh pr checks`, fix, push, re-invoke wait-ci.sh
 # - "watching" → chunk timeout expired, re-invoke wait-ci.sh (NOT an error)
+# - "no-checks" → no check registered within CEKERNEL_CI_REGISTER_GRACE (see below)
 ```
+
+`wait-ci.sh` already waits for checks to register after `gh pr create`, so `no-checks` means none appeared at all. Decide from the repository:
+
+- No workflow under `.github/workflows/` would start for this PR: the repository has no CI for it. Proceed to Phase 4 and write `- **CI**: none (no checks registered)` in the Result comment, so the Reviewer and the human know nothing was verified by CI.
+- A workflow would start for this PR, but none did: CI failed to start. Do not treat this as passed. Post a Result comment (Status: failed, reason: CI did not start) and run `notify-complete.sh <issue-number> failed "CI did not start"`.
+
+A workflow "would start" only if its `on:` triggers match this PR: `pull_request` / `pull_request_target` with the default or an `opened` / `synchronize` activity type (not only `closed`), or `push` to your branch; and any `branches:` / `paths:` filters match your base branch and changed files. When unsure, report failed: a human can tell a missing CI from a broken one, and a wrong pass merges unverified code.
 
 **Anti-pattern — do NOT**:
 - Poll `gh run view` or `gh pr checks` (without `--watch`) in a loop
