@@ -11,6 +11,7 @@ $CEKERNEL_VAR_DIR/ipc/{CEKERNEL_SESSION_ID}/
 ├── orchestrator.claude-session-id # Claude Code session UUID (captured by spawn-orchestrator.sh)
 ├── orchestrator.spawned  # Orchestrator spawn timestamp (epoch, spawn-orchestrator.sh)
 ├── env.sh                # Orchestrator env delivery script (#652, spawn-orchestrator.sh)
+├── orchestrator.settings.json # Merged --settings file, owner-only (#702, spawn-orchestrator.sh)
 ├── repo                  # Repo name for orchctl ls/ps filtering (orchestrator-launch)
 ├── worker-4.state        # Worker #4 state file
 ├── worker-4.type         # Agent type: worker or reviewer (spawn.sh)

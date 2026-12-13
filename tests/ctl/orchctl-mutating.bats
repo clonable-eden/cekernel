@@ -800,6 +800,33 @@ make_stale_blocked_orch() {
   assert_not_exists "session dir removed after cleanup" "$session_dir"
 }
 
+@test "gc removes orchestrator.settings.json so a dead orchestrator's session dir is reclaimed (#742)" {
+  mock_claude
+  local session_dir="${IPC_BASE}/session-gc-orch8"
+  mkdir -p "$session_dir"
+  echo "$SESSION_TOKEN" > "${session_dir}/orchestrator.claude-session-id"
+  echo "1711000000" > "${session_dir}/orchestrator.spawned"
+  echo '{"env":{}}' > "${session_dir}/orchestrator.settings.json"
+  # queue empty → agents --json replies [] → session missing → dead
+
+  run bash "$ORCHCTL" gc
+  assert_not_exists "settings file removed" "${session_dir}/orchestrator.settings.json"
+  assert_not_exists "session dir removed after cleanup" "$session_dir"
+}
+
+@test "gc --dry-run reports orchestrator.settings.json without removing it (#742)" {
+  mock_claude
+  local session_dir="${IPC_BASE}/session-gc-orch9"
+  mkdir -p "$session_dir"
+  echo "$SESSION_TOKEN" > "${session_dir}/orchestrator.claude-session-id"
+  echo '{"env":{}}' > "${session_dir}/orchestrator.settings.json"
+
+  run bash "$ORCHCTL" gc --dry-run
+  assert_file_exists "settings file preserved" "${session_dir}/orchestrator.settings.json"
+  assert_match "output mentions the settings file" \
+    "would remove stale metadata: .*orchestrator.settings.json" "$output"
+}
+
 @test "gc removes a legacy orchestrator.pid file (v2 is session-ID based)" {
   mock_claude
   local session_dir="${IPC_BASE}/session-gc-orch7"
