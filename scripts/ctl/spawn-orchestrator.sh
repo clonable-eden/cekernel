@@ -65,11 +65,20 @@ for _existing in "${OWN_METADATA[@]}" "${CEKERNEL_IPC_DIR}/orchestrator.claude-s
 done
 
 SESSION_MAY_EXIST=0
+SPAWN_ERR=""
+# After --bg succeeded, every failure says "may still be running":
+# orchestrator-launch.md routes on that phrase to report instead of
+# relaunching a second Orchestrator (#750).
 _spawn_orchestrator_on_exit() {
   local rc=$?
+  [[ -z "$SPAWN_ERR" ]] || rm -f "$SPAWN_ERR"
   [[ "$rc" -ne 0 ]] || return 0
   if [[ "$SESSION_MAY_EXIST" -eq 0 ]]; then
     rm -f "${OWN_METADATA[@]}"
+  else
+    echo "The Orchestrator may still be running, so its metadata is kept in" \
+      "${CEKERNEL_IPC_DIR}. Check 'claude agents'; once no session for this" \
+      "launch is running, remove that directory by hand." >&2
   fi
 }
 trap _spawn_orchestrator_on_exit EXIT
@@ -141,12 +150,15 @@ printf '%s\n' "$REPO_ROOT" > "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
 # an auto-detached Bash call no longer kills the process (#558), but
 # whether a background-task completion re-invokes a `done` session is
 # unverified — without re-invocation the Orchestrator would stall silently.
-# stderr discarded — analysis uses transcripts.
+# claude's stderr is held back and shown only when the spawn fails, so
+# that its reason (e.g. an untrusted workspace) reaches the user (#750).
+SPAWN_ERR=$(mktemp "${TMPDIR:-/tmp}/cekernel-spawn-err.XXXXXX")
 SHORT_ID=$(
   export PATH="${CEKERNEL_ORCHESTRATOR_SCRIPTS}:${CEKERNEL_PROCESS_SCRIPTS}:${CEKERNEL_SHARED_SCRIPTS}:${PATH}" && \
-  claude_bg_spawn "$REPO_ROOT" "${CEKERNEL_BARE_FLAGS[@]}" --agent "$AGENT_NAME" "$PROMPT" 2>/dev/null
+  claude_bg_spawn "$REPO_ROOT" "${CEKERNEL_BARE_FLAGS[@]}" --agent "$AGENT_NAME" "$PROMPT" 2>"$SPAWN_ERR"
 ) || {
   echo "Error: claude --bg spawn failed for Orchestrator (no session created)" >&2
+  sed 's/^/  claude: /' "$SPAWN_ERR" >&2
   exit 1
 }
 SESSION_MAY_EXIST=1
@@ -169,9 +181,6 @@ if ! CLAUDE_SESSION_ID=$(claude_bg_capture_session_id "$SHORT_ID" "$CWD_REAL"); 
   else
     echo "Error: session-ID capture failed for Orchestrator" \
       "(no short ID in spawn output, no matching background session)" >&2
-    echo "The Orchestrator may still be running, so its metadata is kept in" \
-      "${CEKERNEL_IPC_DIR}. Check 'claude agents'; once no session for this" \
-      "launch is running, remove that directory by hand." >&2
     exit 1
   fi
 fi
