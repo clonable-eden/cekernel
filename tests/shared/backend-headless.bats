@@ -202,6 +202,36 @@ FULL_UUID="aaaa1111-2222-4333-8444-555566667777"
   assert_match "argv keeps --plugin-dir context" "--plugin-dir" "$argv"
 }
 
+# ── spawn: stderr temp file (#755) ──
+
+# assert_no_spawn_err_left <dir> — no cekernel-spawn-err.* remains in <dir>
+assert_no_spawn_err_left() {
+  local left
+  left=$(find "$1" -name 'cekernel-spawn-err.*' 2>/dev/null)
+  assert_eq "no stderr temp file left" "" "$left"
+}
+
+@test "spawn leaves no stderr temp file on success (#755)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  mock_claude_enqueue_short_id "aaaa1111"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$FULL_UUID" background "$WORKTREE_REAL" 1700000000000 busy)]"
+
+  run backend_spawn_worker 506 worker "$WORKTREE" "test prompt" worker
+  assert_eq "spawn succeeds" "0" "$status"
+  assert_no_spawn_err_left "$TMPDIR"
+}
+
+@test "spawn leaves no stderr temp file when claude --bg fails (#755)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  mock_claude_fail_bg
+
+  run backend_spawn_worker 507 worker "$WORKTREE" "test prompt" worker
+  assert_eq "spawn fails" "1" "$status"
+  assert_match "claude's reason is shown" "Workspace not trusted" "$output"
+  assert_no_spawn_err_left "$TMPDIR"
+}
+
 # ── handle accessor ──
 
 @test "backend_get_handle returns the opaque session token" {

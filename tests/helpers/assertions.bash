@@ -13,6 +13,7 @@
 # API:
 #   assert_eq <label> <expected> <actual>     — exact string equality
 #   assert_match <label> <regex> <actual>     — bash [[ =~ ]] regex match
+#   assert_not_match <label> <regex> <actual> — regex does NOT match
 #   assert_file_exists <label> <path>         — path is a regular file
 #   assert_dir_exists <label> <path>          — path is a directory
 #   assert_not_exists <label> <path>          — path does not exist
@@ -37,6 +38,17 @@ assert_match() {
   echo "FAIL: ${label}" >&2
   echo "  pattern: ${pattern}" >&2
   echo "  actual:  ${actual}" >&2
+  return 1
+}
+
+assert_not_match() {
+  local label="$1" pattern="$2" actual="$3"
+  if ! [[ "$actual" =~ $pattern ]]; then
+    return 0
+  fi
+  echo "FAIL: ${label}" >&2
+  echo "  unexpected pattern: ${pattern}" >&2
+  echo "  actual:             ${actual}" >&2
   return 1
 }
 
