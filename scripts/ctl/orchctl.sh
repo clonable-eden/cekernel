@@ -1164,7 +1164,16 @@ cmd_gc() {
       [[ -d "$session_dir" ]] || continue
       local orch_sid_file="${session_dir}orchestrator.claude-session-id"
       local orch_legacy_pid_file="${session_dir}orchestrator.pid"
-      [[ -f "$orch_sid_file" || -f "$orch_legacy_pid_file" ]] || continue
+      if [[ ! -f "$orch_sid_file" && ! -f "$orch_legacy_pid_file" ]]; then
+        # No token: liveness cannot be judged (ADR-0018 — keep on doubt).
+        # spawn-orchestrator.sh leaves these files only when a session may
+        # be running without a captured token, or while a launch is in
+        # flight (#744): report them so a human can decide.
+        if [[ -f "${session_dir}env.sh" || -f "${session_dir}orchestrator.settings.json" ]]; then
+          echo "gc: untracked orchestrator metadata (no session token) left in place: ${session_dir} — a launch may be in progress; otherwise check 'claude agents' and remove it by hand" >&2
+        fi
+        continue
+      fi
 
       local orch_token="" orch_verdict=""
       if [[ -f "$orch_sid_file" ]]; then

@@ -37,6 +37,28 @@ source "${SCRIPT_DIR}/../shared/claude-session-id.sh"
 PROMPT="${1:?Usage: spawn-orchestrator.sh <prompt>}"
 REPO_ROOT="$(resolve_repo_root)"
 
+# ── Failure cleanup (#744) ──
+# Until claude --bg succeeds no Orchestrator can exist, so a failure
+# removes the files this script writes (the settings file may carry
+# secrets). After --bg succeeds the session may be running and sources
+# env.sh on every Bash call: a later failure keeps the files and names the
+# dir for a human. The session dir and its `repo` file belong to the
+# launching skill and are never touched here.
+OWN_METADATA=(
+  "${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
+  "${CEKERNEL_IPC_DIR}/env.sh"
+  "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
+)
+SESSION_MAY_EXIST=0
+_spawn_orchestrator_on_exit() {
+  local rc=$?
+  [[ "$rc" -ne 0 ]] || return 0
+  if [[ "$SESSION_MAY_EXIST" -eq 0 ]]; then
+    rm -f "${OWN_METADATA[@]}"
+  fi
+}
+trap _spawn_orchestrator_on_exit EXIT
+
 # --bare is conditional on auth availability (ADR-0016 Amendment 1):
 # bare_mode_prepare drops --bare (OAuth/keychain auth) with a stderr notice
 # when no bare-compatible auth path exists — interactive spawn paths branch
@@ -109,9 +131,10 @@ SHORT_ID=$(
   export PATH="${CEKERNEL_ORCHESTRATOR_SCRIPTS}:${CEKERNEL_PROCESS_SCRIPTS}:${CEKERNEL_SHARED_SCRIPTS}:${PATH}" && \
   claude_bg_spawn "$REPO_ROOT" "${CEKERNEL_BARE_FLAGS[@]}" --agent "$AGENT_NAME" "$PROMPT" 2>/dev/null
 ) || {
-  echo "Error: claude --bg spawn failed for Orchestrator" >&2
+  echo "Error: claude --bg spawn failed for Orchestrator (no session created)" >&2
   exit 1
 }
+SESSION_MAY_EXIST=1
 
 # ── Capture the daemon-assigned session ID (ADR-0016 normative order) ──
 # Primary: short ID from the spawn line, prefix-matched against the
@@ -131,6 +154,9 @@ if ! CLAUDE_SESSION_ID=$(claude_bg_capture_session_id "$SHORT_ID" "$CWD_REAL"); 
   else
     echo "Error: session-ID capture failed for Orchestrator" \
       "(no short ID in spawn output, no matching background session)" >&2
+    echo "The Orchestrator may still be running, so its metadata is kept in" \
+      "${CEKERNEL_IPC_DIR}. Check 'claude agents'; once no session for this" \
+      "launch is running, remove that directory by hand." >&2
     exit 1
   fi
 fi
