@@ -9,7 +9,7 @@
 #
 # Functions:
 #   transcript_locate_worker <issue-number> [claude-home] [var-dir]
-#     — Find Worker/Reviewer transcripts by issue number
+#     — Find Worker transcripts (and pre-ADR-0021 spawned Reviewers) by issue number
 #     — Prefers the session UUID captured at spawn time (ADR-0016 Phase 1):
 #       scans ${var-dir}/ipc/*/{type}-{N}.claude-session-id and resolves
 #       <project>/<UUID>.jsonl directly; falls back to the issue glob when
@@ -30,8 +30,21 @@
 #     — Outputs one path per line to stdout
 #     — Returns 1 if no .spawned files or no transcripts found
 #
+#   transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]
+#     — Find Reviewer subagent transcripts by issue number (#770)
+#     — Looks under <project>/<orchestrator UUID>/subagents/ for a
+#       *.meta.json whose agentType contains "reviewer" and a transcript
+#       whose "Review PR #<pr> for issue #<N>" prompt names the issue
+#       (the prompt format agents/orchestrator.md prescribes; changing
+#       that format breaks this match); falls back to scanning the
+#       subagents/ dirs of one project (project-slug, else the current
+#       git repository's)
+#     — Outputs one path per line to stdout
+#     — Returns 1 if no transcripts found (error on stderr)
+#
 # Claude Code transcript locations (as of ADR-0013):
 #   Worker/Reviewer: ~/.claude/projects/*-issue-{number}-*/*.jsonl
+#   Reviewer (subagent, ADR-0021): ~/.claude/projects/<project>/<orchestrator UUID>/subagents/agent-*.jsonl
 #   Orchestrator (claude -p):  ~/.claude/projects/<project>/<session-id>.jsonl
 #   Orchestrator (legacy):     ~/.claude/projects/<project>/<session-id>/subagents/*.jsonl
 
@@ -179,7 +192,8 @@ _transcript_derive_main_project_slug() {
   local worker_slug
   worker_slug=$(basename "$worker_dir")
   # Split at --worktrees- to get main project slug
-  # Claude Code converts both / and . to - so .worktrees/ becomes --worktrees-
+  # Claude Code converts every non-alphanumeric character (/ and . included)
+  # to -, so .worktrees/ becomes --worktrees-
   local main_slug="${worker_slug%%--worktrees-*}"
 
   if [[ "$main_slug" == "$worker_slug" ]]; then
@@ -317,6 +331,96 @@ transcript_locate_orchestrator_by_issue() {
 
   if [[ "$any_found" -eq 0 ]]; then
     echo "No Orchestrator transcripts found for issue #${issue_number} (sessions checked from .spawned files)" >&2
+    return 1
+  fi
+}
+
+# _transcript_reviewer_in_dir <subagents-dir> <issue-number>
+# Prints each Reviewer subagent transcript in <subagents-dir> whose task
+# prompt names <issue-number>. A transcript is a Reviewer's when its
+# sibling agent-<id>.meta.json has an agentType containing "reviewer"
+# (matches the plugin-namespaced "cekernel:reviewer" too). The issue comes
+# from the first "Review PR #<pr> for issue #<N>" line, the prompt format
+# orchestrator.md prescribes. Returns 1 when none is found.
+_transcript_reviewer_in_dir() {
+  local dir="$1" issue_number="$2" found=0 meta jsonl
+  # find, not a glob: this file is sourced, possibly by zsh, where an
+  # unmatched glob is an error
+  while IFS= read -r -d '' meta; do
+    grep -q '"agentType" *: *"[^"]*reviewer' "$meta" || continue
+    jsonl="${meta%.meta.json}.jsonl"
+    [[ -f "$jsonl" ]] || continue
+    grep -m1 'Review PR #' "$jsonl" | grep -Eq "for issue #${issue_number}([^0-9]|\$)" || continue
+    echo "$jsonl"
+    found=$((found + 1))
+  done < <(find "$dir" -maxdepth 1 -name '*.meta.json' -print0 2>/dev/null | sort -z)
+  [[ "$found" -gt 0 ]]
+}
+
+# transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]
+# Finds Reviewer transcripts for an issue. The Reviewer is an Orchestrator
+# subagent (ADR-0012 Amendment 2, ADR-0021), so its transcript is stored
+# under <projects>/<project>/<orchestrator UUID>/subagents/ (#770).
+#
+# Strategy 1: Orchestrator UUIDs from orchestrator.claude-session-id in the
+#   IPC sessions that spawned a Worker for the issue (worker-N.spawned).
+# Strategy 2 (fallback): every <projects>/<project-slug>/*/subagents/
+#   directory — used when no UUID is recorded (e.g. gc removed it) or none
+#   resolves. Issue numbers repeat across repositories, so the scan stays
+#   inside one project: project-slug if given, else the slug of the current
+#   git repository's main checkout (worktrees map to it). With neither, the
+#   scan is skipped rather than widened. Unlike
+#   _transcript_derive_main_project_slug, this does not need a Worker
+#   worktree's project dir, which may be gone or never created.
+#
+# Outputs one path per line. Returns 1 if none is found (error on stderr).
+transcript_locate_reviewer() {
+  local issue_number="${1:?Usage: transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]}"
+  local var_dir="${2:-${CEKERNEL_VAR_DIR:-$HOME/.local/var/cekernel}}"
+  local claude_home="${3:-${HOME}/.claude}"
+  local project_slug="${4:-}"
+
+  if ! [[ "$issue_number" =~ ^[0-9]+$ ]]; then
+    echo "transcript_locate_reviewer: issue number must be numeric: ${issue_number}" >&2
+    return 1
+  fi
+
+  local projects_dir="${claude_home}/projects"
+  local any_found=0 spawned uuid dir uuids_seen=""
+
+  # Strategy 1: subagent dirs of the Orchestrators that ran this issue
+  while IFS= read -r -d '' spawned; do
+    uuid=$(cat "$(dirname "$spawned")/orchestrator.claude-session-id" 2>/dev/null | tr -d '[:space:]') || true
+    [[ -n "$uuid" ]] || continue
+    case " $uuids_seen " in *" $uuid "*) continue ;; esac
+    uuids_seen="$uuids_seen $uuid"
+    while IFS= read -r -d '' dir; do
+      _transcript_reviewer_in_dir "$dir" "$issue_number" && any_found=1
+    done < <(find "$projects_dir" -mindepth 3 -maxdepth 3 -type d -path "*/${uuid}/subagents" -print0 2>/dev/null)
+  done < <(find "${var_dir}/ipc" -maxdepth 2 -name "worker-${issue_number}.spawned" -print0 2>/dev/null)
+
+  # Strategy 2: scan the subagent dirs of one project
+  if [[ "$any_found" -eq 0 ]]; then
+    if [[ -z "$project_slug" ]]; then
+      local common_dir
+      if common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+        # Claude Code maps every non-alphanumeric character to "-"
+        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
+      fi
+    fi
+    if [[ -n "$project_slug" && -d "${projects_dir}/${project_slug}" ]]; then
+      while IFS= read -r -d '' dir; do
+        _transcript_reviewer_in_dir "$dir" "$issue_number" && any_found=1
+      done < <(find "${projects_dir}/${project_slug}" -mindepth 2 -maxdepth 2 -type d -name subagents -print0 2>/dev/null | sort -z)
+    elif [[ -z "$project_slug" ]]; then
+      echo "transcript_locate_reviewer: project unknown (no project-slug, not in a git repository); skipped the subagent scan" >&2
+    else
+      echo "transcript_locate_reviewer: no project dir ${projects_dir}/${project_slug}; skipped the subagent scan" >&2
+    fi
+  fi
+
+  if [[ "$any_found" -eq 0 ]]; then
+    echo "No Reviewer transcripts found for issue #${issue_number}" >&2
     return 1
   fi
 }

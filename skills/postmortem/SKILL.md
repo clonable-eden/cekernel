@@ -33,10 +33,14 @@ source "${CEKERNEL_SCRIPTS}/shared/load-env.sh"
 source "${CEKERNEL_SCRIPTS}/shared/transcript-locator.sh"
 
 WORKER_TRANSCRIPTS=""
+REVIEWER_TRANSCRIPTS=""
 ORCHESTRATOR_TRANSCRIPTS=""
 for ISSUE in <issue-numbers...>; do
   FOUND=$(transcript_locate_worker "$ISSUE" 2>/dev/null) || true
   WORKER_TRANSCRIPTS="${WORKER_TRANSCRIPTS:+${WORKER_TRANSCRIPTS}$'\n'}${FOUND}"
+
+  FOUND=$(transcript_locate_reviewer "$ISSUE" 2>/dev/null) || true
+  REVIEWER_TRANSCRIPTS="${REVIEWER_TRANSCRIPTS:+${REVIEWER_TRANSCRIPTS}$'\n'}${FOUND}"
 
   FOUND=$(transcript_locate_orchestrator_by_issue "$ISSUE" 2>/dev/null) || true
   ORCHESTRATOR_TRANSCRIPTS="${ORCHESTRATOR_TRANSCRIPTS:+${ORCHESTRATOR_TRANSCRIPTS}$'\n'}${FOUND}"
@@ -46,7 +50,8 @@ done
 Identify each transcript's type:
 
 - Found via `transcript_locate_orchestrator_by_issue` → **Orchestrator** (session reverse-lookup via IPC `.spawned` files; no inspection needed)
-- `transcript_locate_worker` returns both Worker and Reviewer transcripts (shared worktree) — distinguish by the first JSONL line's `agentSetting` field: contains `worker` → **Worker**; contains `reviewer` → **Reviewer** (matches namespaced forms too); missing/no match → **unknown** (still analyze, labeled as unknown)
+- Found via `transcript_locate_reviewer` → **Reviewer** (an Orchestrator subagent, ADR-0021; matched by agent type and the issue in its prompt)
+- `transcript_locate_worker` returns Worker transcripts, plus Reviewer transcripts from older runs where the Reviewer was spawned into the Worker's worktree — distinguish by the first JSONL line's `agentSetting` field: contains `worker` → **Worker**; contains `reviewer` → **Reviewer** (matches namespaced forms too); missing/no match → **unknown** (still analyze, labeled as unknown)
 
 Report the discovery (issues, per-type counts, total, and any missing transcripts with reasons). If no transcripts are found at all, report the failure and stop.
 

@@ -98,3 +98,100 @@ setup() {
   assert_eq "exit 0" "0" "$status"
   assert_match "finds orchestrator transcript" "agent-010\.jsonl" "$output"
 }
+
+# ── Reviewer subagent transcripts (#770) ──
+# The Reviewer runs as an Orchestrator subagent (ADR-0012 Amendment 2), so
+# its transcript lives under <project>/<orchestrator UUID>/subagents/ with
+# a sibling agent-<id>.meta.json naming the agent type.
+
+ORCH_UUID="cccc2222-3333-4444-8555-666677778888"
+
+# make_subagent <dir> <name> <agentType> <prompt>
+make_subagent() {
+  mkdir -p "$1"
+  printf '{"agentType":"%s","description":"Review PR"}\n' "$3" > "$1/$2.meta.json"
+  printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$4" > "$1/$2.jsonl"
+}
+
+@test "locate_reviewer finds the Reviewer subagent transcript via the orchestrator UUID" {
+  echo "$ORCH_UUID" > "${IPC_DIR}/orchestrator.claude-session-id"
+  touch "${IPC_DIR}/worker-42.spawned"
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "cekernel:reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$sub" agent-r43 "cekernel:reviewer" "Review PR #51 for issue #43. The PR base branch is main."
+  make_subagent "$sub" agent-x42 "general-purpose" "Review PR #50 for issue #42."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the issue-42 reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer does not match an issue number that is a prefix of another" {
+  echo "$ORCH_UUID" > "${IPC_DIR}/orchestrator.claude-session-id"
+  touch "${IPC_DIR}/worker-42.spawned"
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r420 "reviewer" "Review PR #60 for issue #420. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_reviewer scans the project's subagent dirs when no orchestrator UUID is recorded" {
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME" "-Users-t-repo"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "found by scan" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer scan ignores another repository's issue with the same number" {
+  local sub="${CLAUDE_HOME}/projects/-Users-t-repo/${ORCH_UUID}/subagents"
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME" "-Users-t-repo"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only this repository's reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer derives the project from the current git repository" {
+  # Claude Code maps every non-alphanumeric character of the path to "-"
+  # (verified on claude 2.1.346: my_repo.x -> my-repo-x).
+  local repo="${BATS_TEST_TMPDIR}/work.d/my_repo"
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  local slug
+  slug=$(cd "$repo" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
+  assert_match "slug maps . and _ to -" "-work-d-my-repo$" "$slug"
+  local sub="${CLAUDE_HOME}/projects/${slug}/${ORCH_UUID}/subagents"
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$sub" agent-r42 "reviewer" "Review PR #50 for issue #42. The PR base branch is main."
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+
+  cd "$repo"
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the current repository's reviewer" "${sub}/agent-r42.jsonl" "$output"
+}
+
+@test "locate_reviewer does not scan other projects when the project cannot be determined" {
+  local other="${CLAUDE_HOME}/projects/-Users-t-other/${OTHER_UUID}/subagents"
+  make_subagent "$other" agent-o42 "reviewer" "Review PR #9 for issue #42. The PR base branch is main."
+  mkdir -p "${BATS_TEST_TMPDIR}/nogit"
+
+  cd "${BATS_TEST_TMPDIR}/nogit"
+  GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR" run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_reviewer returns exit 1 when no Reviewer transcript exists" {
+  run transcript_locate_reviewer 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_reviewer rejects a non-numeric issue number" {
+  run transcript_locate_reviewer abc "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
