@@ -123,9 +123,14 @@ an event.
      when its parent is gone, whatever the signal.
      - One gap remains. A command substitution already running inside a
        child (`backend_worker_status`, `backend_stop_confirm`) can
-       finish after the parent dies. Each is a single bounded call. The
-       `TERMINATED` write sits in the child itself, which has stopped, so
-       write-once holds.
+       finish after the parent dies. Each is a single bounded call.
+       - Under TERM, the trap stops the child, so the late return never
+         reaches a write.
+       - Under SIGKILL, the child is still running. The liveness check
+         therefore also runs right after each external call and right
+         before each `worker_state_write`, so an orphaned child cannot
+         overwrite a `TERMINATED` record. No trap runs, so `RESULT_DIR`
+         is left behind.
    - Each watch writes only its own issue's files:
      - the state file (`TERMINATED` for `crashed` / `blocked`)
      - its `logs/worker-N.log` lines
@@ -139,7 +144,8 @@ an event.
    - A `--chunk <seconds>` flag that overrides
      `CEKERNEL_WATCH_CHUNK_TIMEOUT` for one call. A value that is not a
      positive integer is a usage error (exit 1).
-   - A parent-liveness check in each `watch_one` loop iteration.
+   - A parent-liveness check at the top of each `watch_one` loop
+     iteration, after each external call, and before each state write.
      - It compares `kill -0` against the parent PID, saved before the
        fork.
      - A child whose parent is gone exits without writing anything.
@@ -253,7 +259,7 @@ re-invoke the session after it completes. But removing the flag:
   where `watch.sh` is killed without printing a result.
 
 Each of these needs its own replacement. Rejected: it costs three new
-guarantees to save about one more wake per hour than this decision does.
+guarantees to save one or two wakes per one-hour Worker compared with this decision.
 
 ### Alternative: Detached supervisor process + terminal state file (as proposed in #675)
 
@@ -265,7 +271,7 @@ cleanup, macOS/Linux differences). Rejected under the Rule of Parsimony.
 
 A single `watch.sh 4 5` keeps the "all issues return together"
 semantics and so keeps the backfill latency. Per-Worker Monitors cost
-one background task each, bounded by `CEKERNEL_MAX_PROCESSES`. Rejected.
+one background task each, bounded by `CEKERNEL_MAX_ORCH_CHILDREN`. Rejected.
 
 ### Alternative: Keep the foreground chunk loop only
 
@@ -303,7 +309,8 @@ fallback (item 6) rather than the default.
   confined to per-issue watches (item 4). Any future script the
   Orchestrator runs under a Monitor must be checked against the same
   argument. The sequential-Orchestrator row of
-  `docs/formal-verification.md` is updated to say that only `watch.sh`
+  `docs/formal-verification.md` and the matching assumption comment in
+  `spec/tla/WorkerLifecycle.tla` are updated to say that only `watch.sh`
   may run concurrently.
 
 ### Trade-offs
