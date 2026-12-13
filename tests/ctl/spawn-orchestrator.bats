@@ -197,7 +197,30 @@ enqueue_capture() {
     "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.repo-root" 2>/dev/null)"
 }
 
-# ── conditional --bare (ADR-0016 Amendment 1) ──
+# ── failure cleanup (#744) ──
+
+@test "spawn removes its own metadata when claude --bg fails (no session created, #744)" {
+  echo "my-repo" > "${CEKERNEL_IPC_DIR}/repo"   # written by the skill (Step D)
+  mock_claude_fail_bg
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_not_exists "env.sh removed" "${CEKERNEL_IPC_DIR}/env.sh"
+  assert_not_exists "settings removed" "${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
+  assert_not_exists "repo-root removed" "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
+  assert_eq "skill's repo file untouched" "my-repo" "$(cat "${CEKERNEL_IPC_DIR}/repo")"
+}
+
+@test "spawn keeps its metadata and names the session dir when the session may be running (#744)" {
+  # --bg succeeded, but neither the short ID nor the cwd fallback resolves:
+  # an Orchestrator may be running and sources env.sh on every Bash call.
+  mock_claude_enqueue_short_id "zzzzzzzz"
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_file_exists "env.sh kept" "${CEKERNEL_IPC_DIR}/env.sh"
+  assert_file_exists "settings kept" "${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
+  assert_file_exists "repo-root kept" "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
+  assert_match "stderr names the session dir" "$CEKERNEL_IPC_DIR" "$output"
+}
 
 # ── env.sh generation (#652) ──
 

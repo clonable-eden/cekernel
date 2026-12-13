@@ -101,6 +101,12 @@
 #     value ("-" or omitted → field absent) — the third verdict input
 #     (ADR-0018 Amendment 1, #673).
 #
+#   mock_claude_fail_bg
+#     Makes every subsequent `claude --bg` call fail the way an untrusted
+#     workspace does (verified v2.1.317, docs/claude-code-constraints.md):
+#     prints `Workspace not trusted. ...` on stderr, exits 1, and creates
+#     no session (agents --json is unaffected). argv is still recorded.
+#
 #   mock_claude_fail_agents
 #     Makes every subsequent `claude agents --json` call fail (exit 1,
 #     no output) — the query-failed contract report (ADR-0018: CLI
@@ -165,6 +171,10 @@ else
     if [[ "$arg" == "--bg" ]]; then
       echo "$*" >> "$STATE_DIR/bg-argv.log"
       env >> "$STATE_DIR/bg-env.log"
+      if [[ -f "$STATE_DIR/bg-fail" ]]; then
+        echo "Workspace not trusted. Run claude once in this directory to accept the trust dialog." >&2
+        exit 1
+      fi
       short_id=""
       if [[ -s "$STATE_DIR/short-ids" ]]; then
         short_id=$(head -n 1 "$STATE_DIR/short-ids")
@@ -243,6 +253,10 @@ mock_claude_agent_record_pair() {
   [[ "$state" != "-" ]] && fields="${fields},\"state\":\"${state}\""
   [[ "$waiting_for" != "-" ]] && fields="${fields},\"waitingFor\":\"${waiting_for}\""
   printf '{%s}' "$fields"
+}
+
+mock_claude_fail_bg() {
+  touch "${MOCK_CLAUDE_STATE_DIR:?call mock_claude first}/bg-fail"
 }
 
 mock_claude_fail_agents() {

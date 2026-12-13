@@ -967,6 +967,37 @@ make_stale_blocked_orch() {
     "would remove stale metadata: .*orchestrator.settings.json" "$output"
 }
 
+@test "gc reports token-less orchestrator metadata and leaves it in place (#744)" {
+  mock_claude
+  local session_dir="${IPC_BASE}/session-gc-untracked"
+  mkdir -p "$session_dir"
+  echo "my-repo" > "${session_dir}/repo"
+  echo "export CEKERNEL_SESSION_ID=x" > "${session_dir}/env.sh"
+  echo '{}' > "${session_dir}/orchestrator.settings.json"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "gc succeeds" "0" "$status"
+  assert_file_exists "env.sh kept" "${session_dir}/env.sh"
+  assert_file_exists "settings kept" "${session_dir}/orchestrator.settings.json"
+  assert_match "untracked metadata reported with its dir" \
+    "untracked orchestrator metadata.*session-gc-untracked" "$output"
+  assert_not_exists "no claude stop without a token" "${MOCK_CLAUDE_STATE_DIR}/stop.log"
+}
+
+@test "gc does not report a session dir that holds only the skill's repo file (#744)" {
+  mock_claude
+  local session_dir="${IPC_BASE}/session-gc-launching"
+  mkdir -p "$session_dir"
+  echo "my-repo" > "${session_dir}/repo"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "gc succeeds" "0" "$status"
+  if [[ "$output" == *"untracked orchestrator metadata"* ]]; then
+    echo "FAIL: repo-only dir reported: $output" >&2
+    return 1
+  fi
+}
+
 @test "gc removes a legacy orchestrator.pid file (v2 is session-ID based)" {
   mock_claude
   local session_dir="${IPC_BASE}/session-gc-orch7"
