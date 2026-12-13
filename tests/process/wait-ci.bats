@@ -105,6 +105,7 @@ teardown() {
     exit 0
   '
   export CEKERNEL_CI_REGISTER_GRACE=4
+  export CEKERNEL_CI_CHUNK_TIMEOUT=8
 
   run bash "$WAIT_CI_SCRIPT" 223
   assert_eq "exits 0" "0" "$status"
@@ -135,7 +136,7 @@ teardown() {
     exec sleep 60
   '
   export CEKERNEL_CI_REGISTER_GRACE=4
-  export CEKERNEL_CI_CHUNK_TIMEOUT=6
+  export CEKERNEL_CI_CHUNK_TIMEOUT=8
 
   run bash "$WAIT_CI_SCRIPT" 228
   assert_eq "exits 0" "0" "$status"
@@ -159,4 +160,45 @@ teardown() {
 
   run bash "$WAIT_CI_SCRIPT" 1
   assert_eq "exits 1" "1" "$status"
+}
+
+@test "wait-ci exits 1 when CEKERNEL_CI_REGISTER_GRACE leaves no room for a gh call in the chunk" {
+  # The grace is checked only between gh calls; a grace close to the chunk
+  # lets the chunk expire first on every call (watching forever).
+  mock_bin gh 'echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2; exit 1'
+  export CEKERNEL_CI_CHUNK_TIMEOUT=11
+  export CEKERNEL_CI_REGISTER_GRACE=10
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_eq "exits 1" "1" "$status"
+}
+
+@test "wait-ci reaches no-checks before the chunk with the default grace and a slow gh" {
+  mock_bin gh 'sleep 1.5; echo "no checks reported on the '"'"'issue/1-x'"'"' branch" >&2; exit 1'
+  export CEKERNEL_CI_CHUNK_TIMEOUT=20
+  unset CEKERNEL_CI_REGISTER_GRACE
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_eq "exits 0" "0" "$status"
+  assert_match "result is no-checks" '"result":"no-checks"' "$output"
+}
+
+@test "wait-ci blames CEKERNEL_CI_CHUNK_TIMEOUT for an invalid chunk" {
+  mock_bin gh 'echo "All checks were successful"; exit 0'
+  export CEKERNEL_CI_CHUNK_TIMEOUT=0
+  unset CEKERNEL_CI_REGISTER_GRACE
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_eq "exits 1" "1" "$status"
+  assert_match "names the chunk variable" "CEKERNEL_CI_CHUNK_TIMEOUT" "$output"
+  assert_not_match "does not blame the unset grace" "CEKERNEL_CI_REGISTER_GRACE" "$output"
+}
+
+@test "wait-ci prints gh stderr when the chunk expires" {
+  mock_bin gh 'echo "gh-progress-marker" >&2; exec sleep 60'
+  export CEKERNEL_CI_CHUNK_TIMEOUT=2
+
+  run bash "$WAIT_CI_SCRIPT" 1
+  assert_match "result is watching" '"result":"watching"' "$output"
+  assert_match "gh stderr shown" "gh-progress-marker" "$output"
 }
