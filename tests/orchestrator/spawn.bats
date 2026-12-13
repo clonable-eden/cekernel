@@ -229,6 +229,16 @@ commit_settings() {
   wait_for_file "$ARGS_FILE"
 }
 
+@test "spawn.sh surfaces claude's reason when claude --bg fails (#750)" {
+  mock_claude_fail_bg
+  run_spawn
+  if [[ "$status" -eq 0 ]]; then
+    echo "FAIL: spawn.sh succeeded although claude --bg failed" >&2
+    return 1
+  fi
+  assert_match "surfaces claude's own reason" "Workspace not trusted" "$output"
+}
+
 @test "spawn.sh without --repo keeps current-repo behavior" {
   run_spawn
   assert_eq "spawn exits 0" "0" "$status"

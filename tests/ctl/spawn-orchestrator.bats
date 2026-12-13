@@ -208,6 +208,9 @@ enqueue_capture() {
   assert_not_exists "settings removed" "${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
   assert_not_exists "repo-root removed" "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
   assert_eq "skill's repo file untouched" "my-repo" "$(cat "${CEKERNEL_IPC_DIR}/repo")"
+  # orchestrator-launch.md routes on these words (#750)
+  assert_match "says no session was created" "no session created" "$output"
+  assert_match "surfaces claude's own reason" "Workspace not trusted" "$output"
 }
 
 @test "spawn keeps its metadata and names the session dir when the session may be running (#744)" {
@@ -220,6 +223,8 @@ enqueue_capture() {
   assert_file_exists "settings kept" "${CEKERNEL_IPC_DIR}/orchestrator.settings.json"
   assert_file_exists "repo-root kept" "${CEKERNEL_IPC_DIR}/orchestrator.repo-root"
   assert_match "stderr names the session dir" "$CEKERNEL_IPC_DIR" "$output"
+  # orchestrator-launch.md routes on these words: report, never relaunch
+  assert_match "says the Orchestrator may still be running" "may still be running" "$output"
 }
 
 @test "spawn refuses a session dir that already holds orchestrator metadata, touching nothing (#749)" {
@@ -233,6 +238,19 @@ enqueue_capture() {
     "$(cat "${CEKERNEL_IPC_DIR}/env.sh")"
   assert_not_exists "no claude --bg call" "${MOCK_CLAUDE_STATE_DIR}/bg-argv.log"
   assert_match "stderr names the session dir" "$CEKERNEL_IPC_DIR" "$output"
+  assert_match "says the earlier Orchestrator may still be running" "may still be running" "$output"
+}
+
+@test "spawn says the Orchestrator may still be running on any failure after --bg succeeded (#750)" {
+  # A write after the spawn fails (orchestrator.spawned is a directory):
+  # the session exists, so the caller must report rather than relaunch.
+  mkdir -p "${CEKERNEL_IPC_DIR}/orchestrator.spawned"
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_match "says the Orchestrator may still be running" "may still be running" "$output"
+  assert_match "names the session dir" "$CEKERNEL_IPC_DIR" "$output"
+  assert_file_exists "env.sh kept for the running session" "${CEKERNEL_IPC_DIR}/env.sh"
 }
 
 @test "spawn refuses a session dir whose earlier launch recorded a session token (#749)" {
