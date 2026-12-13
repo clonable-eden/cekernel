@@ -87,7 +87,12 @@ bg_session_spawn() {
   # is held back and shown only when the spawn fails, so that its reason
   # (e.g. an untrusted workspace) reaches the caller (#750).
   local short_id spawn_err
-  spawn_err=$(mktemp "${TMPDIR:-/tmp}/cekernel-spawn-err.XXXXXX")
+  # Explicit check: tmux/wezterm call this under `|| return 1`, where set -e
+  # is off — a temp-file failure must not surface as a claude failure (#753).
+  spawn_err=$(mktemp "${TMPDIR:-/tmp}/cekernel-spawn-err.XXXXXX") || {
+    echo "Error: cannot create a temp file for claude's stderr (issue #${issue})" >&2
+    return 1
+  }
   short_id=$(
     cd "$worktree" && \
     source .cekernel-env && \

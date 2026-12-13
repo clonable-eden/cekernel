@@ -264,6 +264,40 @@ enqueue_capture() {
     "$(cat "${CEKERNEL_IPC_DIR}/orchestrator.claude-session-id")"
 }
 
+# ── stderr temp file (#750, #753) ──
+
+# assert_no_spawn_err_left <dir> — no cekernel-spawn-err.* remains in <dir>
+assert_no_spawn_err_left() {
+  local left
+  left=$(find "$1" -name 'cekernel-spawn-err.*' 2>/dev/null)
+  assert_eq "no stderr temp file left" "" "$left"
+}
+
+@test "spawn leaves no stderr temp file on success (#753)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "spawn succeeds" "0" "$status"
+  assert_no_spawn_err_left "$TMPDIR"
+}
+
+@test "spawn leaves no stderr temp file when claude --bg fails (#753)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  mock_claude_fail_bg
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_no_spawn_err_left "$TMPDIR"
+}
+
+@test "spawn leaves no stderr temp file on a failure after --bg succeeded (#753)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  mkdir -p "${CEKERNEL_IPC_DIR}/orchestrator.spawned"
+  enqueue_capture
+  run_spawn "test prompt"
+  assert_eq "spawn fails" "1" "$status"
+  assert_no_spawn_err_left "$TMPDIR"
+}
+
 # ── env.sh generation (#652) ──
 
 @test "spawn generates env.sh in CEKERNEL_IPC_DIR with CEKERNEL_* vars" {
