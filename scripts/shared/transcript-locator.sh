@@ -30,12 +30,15 @@
 #     — Outputs one path per line to stdout
 #     — Returns 1 if no .spawned files or no transcripts found
 #
-#   transcript_locate_reviewer <issue-number> [var-dir] [claude-home]
+#   transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]
 #     — Find Reviewer subagent transcripts by issue number (#770)
 #     — Looks under <project>/<orchestrator UUID>/subagents/ for a
 #       *.meta.json whose agentType contains "reviewer" and a transcript
-#       whose "Review PR #<pr> for issue #<N>" prompt names the issue;
-#       falls back to scanning every subagents/ dir
+#       whose "Review PR #<pr> for issue #<N>" prompt names the issue
+#       (the prompt format agents/orchestrator.md prescribes; changing
+#       that format breaks this match); falls back to scanning the
+#       subagents/ dirs of one project (project-slug, else the current
+#       git repository's)
 #     — Outputs one path per line to stdout
 #     — Returns 1 if no transcripts found (error on stderr)
 #
@@ -360,14 +363,19 @@ _transcript_reviewer_in_dir() {
 #
 # Strategy 1: Orchestrator UUIDs from orchestrator.claude-session-id in the
 #   IPC sessions that spawned a Worker for the issue (worker-N.spawned).
-# Strategy 2 (fallback): every <projects>/*/*/subagents/ directory — used
-#   when no UUID is recorded (e.g. gc removed it) or none resolves.
+# Strategy 2 (fallback): every <projects>/<project-slug>/*/subagents/
+#   directory — used when no UUID is recorded (e.g. gc removed it) or none
+#   resolves. Issue numbers repeat across repositories, so the scan stays
+#   inside one project: project-slug if given, else the slug of the current
+#   git repository's main checkout (worktrees map to it). With neither, the
+#   scan is skipped rather than widened.
 #
 # Outputs one path per line. Returns 1 if none is found (error on stderr).
 transcript_locate_reviewer() {
-  local issue_number="${1:?Usage: transcript_locate_reviewer <issue-number> [var-dir] [claude-home]}"
+  local issue_number="${1:?Usage: transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]}"
   local var_dir="${2:-${CEKERNEL_VAR_DIR:-$HOME/.local/var/cekernel}}"
   local claude_home="${3:-${HOME}/.claude}"
+  local project_slug="${4:-}"
 
   if ! [[ "$issue_number" =~ ^[0-9]+$ ]]; then
     echo "transcript_locate_reviewer: issue number must be numeric: ${issue_number}" >&2
@@ -375,22 +383,34 @@ transcript_locate_reviewer() {
   fi
 
   local projects_dir="${claude_home}/projects"
-  local any_found=0 spawned uuid dir
+  local any_found=0 spawned uuid dir uuids_seen=""
 
   # Strategy 1: subagent dirs of the Orchestrators that ran this issue
   while IFS= read -r -d '' spawned; do
     uuid=$(cat "$(dirname "$spawned")/orchestrator.claude-session-id" 2>/dev/null | tr -d '[:space:]') || true
     [[ -n "$uuid" ]] || continue
+    case " $uuids_seen " in *" $uuid "*) continue ;; esac
+    uuids_seen="$uuids_seen $uuid"
     while IFS= read -r -d '' dir; do
       _transcript_reviewer_in_dir "$dir" "$issue_number" && any_found=1
     done < <(find "$projects_dir" -mindepth 3 -maxdepth 3 -type d -path "*/${uuid}/subagents" -print0 2>/dev/null)
   done < <(find "${var_dir}/ipc" -maxdepth 2 -name "worker-${issue_number}.spawned" -print0 2>/dev/null)
 
-  # Strategy 2: scan every subagent dir
+  # Strategy 2: scan the subagent dirs of one project
   if [[ "$any_found" -eq 0 ]]; then
-    while IFS= read -r -d '' dir; do
-      _transcript_reviewer_in_dir "$dir" "$issue_number" && any_found=1
-    done < <(find "$projects_dir" -mindepth 3 -maxdepth 3 -type d -name subagents -print0 2>/dev/null | sort -z)
+    if [[ -z "$project_slug" ]]; then
+      local common_dir
+      if common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | tr '/.' '--')
+      fi
+    fi
+    if [[ -n "$project_slug" && -d "${projects_dir}/${project_slug}" ]]; then
+      while IFS= read -r -d '' dir; do
+        _transcript_reviewer_in_dir "$dir" "$issue_number" && any_found=1
+      done < <(find "${projects_dir}/${project_slug}" -mindepth 2 -maxdepth 2 -type d -name subagents -print0 2>/dev/null | sort -z)
+    elif [[ -z "$project_slug" ]]; then
+      echo "transcript_locate_reviewer: project unknown (no project-slug, not in a git repository); skipped the subagent scan" >&2
+    fi
   fi
 
   if [[ "$any_found" -eq 0 ]]; then
