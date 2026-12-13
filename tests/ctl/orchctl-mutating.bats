@@ -137,6 +137,144 @@ worker_state() {
   assert_eq "resume completed: exit 1" "1" "$status"
 }
 
+# ── resume: human-suspended workers (ADR-0023 Decision 4, #737) ──
+# A Worker that consumed SUSPEND ends TERMINATED/cancelled:SUSPEND*. The
+# owning Orchestrator resumes it itself while alive, so a human resume is
+# accepted only once that Orchestrator is verifiably dead.
+
+SUSPENDED_LINE="TERMINATED:2026-12-01T10:00:00Z:cancelled:SUSPEND signal received"
+
+# make_suspended_worker <orch-mode>
+#   token    — orchestrator.claude-session-id holds SESSION_TOKEN
+#   reaped   — no token, orchestrator.reaped present
+#   legacy   — only a legacy orchestrator.pid
+#   none     — no orchestrator metadata at all
+make_suspended_worker() {
+  make_worker 10 "$SUSPENDED_LINE"
+  case "$1" in
+    token)  echo "$SESSION_TOKEN" > "${IPC}/orchestrator.claude-session-id" ;;
+    reaped) printf 'verdict=done\n' > "${IPC}/orchestrator.reaped" ;;
+    legacy) echo "99999999" > "${IPC}/orchestrator.pid" ;;
+    none)   ;;
+  esac
+}
+
+assert_resume_refused() {
+  local label="$1"
+  run bash "$ORCHCTL" resume 10 --session "$SESSION"
+  assert_eq "${label}: exit 1" "1" "$status"
+  assert_eq "${label}: state unchanged" "$SUSPENDED_LINE" "$(worker_state 10)"
+}
+
+assert_resume_accepted() {
+  local label="$1"
+  run bash "$ORCHCTL" resume 10 --session "$SESSION"
+  assert_eq "${label}: exit 0" "0" "$status"
+  assert_match "${label}: state changed to READY" "^READY:" "$(worker_state 10)"
+  assert_match "${label}: prints the resume command" \
+    "spawn-worker.sh --resume 10" "$output"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is busy" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+  assert_resume_refused "busy"
+  assert_match "explains that the orchestrator resumes it" \
+    "Orchestrator" "$output"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is blocked" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 blocked)]"
+  assert_resume_refused "blocked"
+}
+
+@test "resume refuses a suspended worker while its orchestrator is stale-blocked" {
+  # Only gc's triple guard may treat stale-blocked as reapable (ADR-0018
+  # Amendment 1); resume never does.
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 stale-blocked)]"
+  assert_resume_refused "stale-blocked"
+}
+
+@test "resume refuses a suspended worker when the agents query fails" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_fail_agents
+  assert_resume_refused "query-failed"
+}
+
+@test "resume refuses a suspended worker on an unknown orchestrator verdict" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record_pair "$SESSION_TOKEN" background /repo 1700000000000 running active)]"
+  assert_resume_refused "unknown-value"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is done" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 done)]"
+  assert_resume_accepted "done"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is stopped" {
+  mock_claude
+  make_suspended_worker token
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 stopped)]"
+  assert_resume_accepted "stopped"
+}
+
+@test "resume accepts a suspended worker once its orchestrator is no longer listed" {
+  mock_claude
+  make_suspended_worker token
+  # empty queue → agents --json replies [] → not-listed
+  assert_resume_accepted "not-listed"
+}
+
+@test "resume accepts a suspended worker whose orchestrator gc already reaped" {
+  mock_claude
+  make_suspended_worker reaped
+  assert_resume_accepted "reaped"
+}
+
+@test "resume treats a legacy orchestrator.pid-only session as dead" {
+  mock_claude
+  make_suspended_worker legacy
+  assert_resume_accepted "legacy pid"
+}
+
+@test "resume refuses a suspended worker with no orchestrator metadata, explaining why" {
+  mock_claude
+  make_suspended_worker none
+  assert_resume_refused "no metadata"
+  assert_match "explains the missing orchestrator record" \
+    "Orchestrator" "$output"
+}
+
+@test "resume without --session refuses an issue recorded in two sessions and points to --session" {
+  mock_claude
+  make_suspended_worker reaped
+  local other="${IPC_BASE}/test-orchctl-mut-00000002"
+  mkdir -p "$other"
+  echo "$SUSPENDED_LINE" > "${other}/worker-10.state"
+  echo "$SESSION_TOKEN" > "${other}/orchestrator.claude-session-id"
+
+  run bash "$ORCHCTL" resume 10
+  assert_eq "ambiguous: exit 1" "1" "$status"
+  assert_eq "state unchanged" "$SUSPENDED_LINE" "$(worker_state 10)"
+  assert_match "points to --session" "--session" "$output"
+}
+
 # ── nice ──
 
 @test "nice changes priority by name and by number" {
