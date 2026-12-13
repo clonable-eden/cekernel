@@ -50,6 +50,20 @@ setup() {
   assert_eq "second call argv" "--bg --agent cekernel:reviewer other" "${lines[1]}"
 }
 
+@test "--bg records the TMPDIR listing it observed (#758)" {
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"; mkdir -p "$TMPDIR"
+  touch "${TMPDIR}/marker-file"
+  claude --bg "prompt" >/dev/null
+  run cat "${MOCK_CLAUDE_STATE_DIR}/bg-tmpdir.log"
+  assert_eq "listing recorded" "marker-file" "$output"
+}
+
+@test "--bg records no TMPDIR listing when TMPDIR is unset (#758)" {
+  unset TMPDIR
+  claude --bg "prompt" >/dev/null
+  assert_not_exists "no listing" "${MOCK_CLAUDE_STATE_DIR}/bg-tmpdir.log"
+}
+
 @test "--bg is detected anywhere in argv, not only as the first flag" {
   mock_claude_enqueue_short_id cafe0001
   run claude --agent cekernel:worker --bg "prompt"
