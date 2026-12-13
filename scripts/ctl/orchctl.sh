@@ -1299,6 +1299,8 @@ cmd_gc() {
       # matches active_issues entries ("session_dir:issue").  (#619 Bug 2)
       if [[ -d "${session_dir}logs" ]]; then
         _gc_clean_orphan_files "${session_dir}" "logs/worker-*" "worker-" "log"
+        # Monitor-driven watch.sh stderr (ADR-0025, #765)
+        _gc_clean_orphan_files "${session_dir}" "logs/watch-*" "watch-" "watch log"
 
         if [[ "$dry_run" -eq 0 ]]; then
           rmdir "${session_dir}logs" 2>/dev/null || true
