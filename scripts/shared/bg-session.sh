@@ -83,18 +83,23 @@ bg_session_spawn() {
   # CEKERNEL_* by sourcing .cekernel-env per Bash call (the normative
   # mechanism, #652).
   # `--bg --bare` with a prompt composes without warnings (verified
-  # v2.1.201, 2026-07-07 — unlike the hidden --exec path). stderr is
-  # discarded — analysis uses transcripts.
-  local short_id
+  # v2.1.201, 2026-07-07 — unlike the hidden --exec path). claude's stderr
+  # is held back and shown only when the spawn fails, so that its reason
+  # (e.g. an untrusted workspace) reaches the caller (#750).
+  local short_id spawn_err
+  spawn_err=$(mktemp "${TMPDIR:-/tmp}/cekernel-spawn-err.XXXXXX")
   short_id=$(
     cd "$worktree" && \
     source .cekernel-env && \
     claude_bg_spawn "$worktree" "${CEKERNEL_BARE_FLAGS[@]}" \
-      --agent "$agent_name" "$prompt" 2>/dev/null
+      --agent "$agent_name" "$prompt" 2>"$spawn_err"
   ) || {
     echo "Error: claude --bg spawn failed for issue #${issue}" >&2
+    sed 's/^/  claude: /' "$spawn_err" >&2
+    rm -f "$spawn_err"
     return 1
   }
+  rm -f "$spawn_err"
 
   # agents --json reports realpath'd cwd (e.g. /tmp → /private/tmp)
   local cwd_real
