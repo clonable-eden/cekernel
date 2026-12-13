@@ -1,4 +1,4 @@
-# ADR-0025: Orchestrator Waits on Workers via Background `watch.sh`
+# ADR-0025: Orchestrator Waits on Workers via Monitor-Driven `watch.sh`
 
 ## Status
 
@@ -9,257 +9,228 @@ Proposed
 The Orchestrator waits on Workers with a **foreground** `watch.sh` call.
 The Bash tool kills a foreground command after 600s, so `watch.sh`
 self-limits each call to `CEKERNEL_WATCH_CHUNK_TIMEOUT` (540s) and returns
-a `watching` sentinel; the Orchestrator re-invokes it (#630). A Worker
-that runs for an hour costs about seven Orchestrator LLM turns that carry
-no information (#675). Waiting on several Workers in one call adds a
-second cost: `watch.sh 4 5` returns only when every listed issue has a
-result, so an early finisher waits up to one chunk before its slot is
-backfilled.
+a `watching` sentinel; the Orchestrator re-invokes it (#630).
 
-Background tasks were ruled out for the Orchestrator because of #558: in
-`claude -p`, the harness could auto-detach a long foreground call, the
-agent ended its turn expecting to be re-invoked, and the process died
-with its watchers. ADR-0016 moved sessions to `claude --bg`, where turn
-end no longer kills the process. But whether a background-task
-completion re-invokes a session whose turn has ended stayed
-**unverified**, so the Orchestrator kept
-`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (#702).
+This has two costs:
+- A Worker that runs for an hour costs about seven Orchestrator LLM turns
+  that carry no information (#675).
+- Waiting on several Workers in one call is slow. `watch.sh 4 5` returns
+  only when every listed issue has a result, so an early finisher waits up
+  to one chunk before its slot is backfilled.
 
-That flag does more than prevent stalls. The
-[env-vars docs](https://code.claude.com/docs/en/env-vars) describe its
-effects. It removes `run_in_background` from the Bash and subagent
+The Orchestrator runs with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
+delivered via `--settings` (#558, #702). Per the
+[env-vars docs](https://code.claude.com/docs/en/env-vars), the flag does
+several things. It removes `run_in_background` from the Bash and subagent
 tools. It also stops Claude Code from moving subagents, long MCP calls,
-and timed-out shell commands to the background automatically. That
-second effect underpins a modeling assumption in
-`docs/formal-verification.md`: a single Orchestrator runs its scripts
-sequentially. If that assumption fails, Hypotheses A (`spawn.sh` slot
-guard is check-then-act) and H (rollback removes a concurrent spawn's
-log dir) become reachable. Per the
-[tools reference](https://code.claude.com/docs/en/tools-reference), a
-foreground command is moved to the background only "when \[it\] reaches
-its timeout without finishing" (default 120s, or the `timeout` the
-model passes).
+and timed-out shell commands to the background automatically. Three
+guarantees rest on it:
 
-Probes on claude v2.1.346 (#675 issue comments) used a `--bg` session in
-a foreign repo, with background tasks enabled and a single background
-job:
+- **The sequential-Orchestrator assumption in
+  `docs/formal-verification.md`.** If it fails, Hypotheses A and H
+  (concurrent `spawn.sh` in one session) become reachable.
+- **The Reviewer subagent runs in the foreground (ADR-0021).** Without
+  the flag, subagents start in the background by default.
+- **No auto-detached wait.** That failure class is #558's.
+
+A first draft of this ADR removed the flag and used `run_in_background`.
+Review showed that this breaks all three guarantees, and that each would
+need its own replacement: a spawn lock, a Reviewer foreground mechanism,
+and handling for the background time limit. That draft was abandoned.
+
+The same docs say that **"MCP tasks and the Monitor tool still run in the
+background"** with the flag set. Probes on claude v2.1.346 (#675 issue
+comments) checked whether that is enough. Each probe used a `--bg`
+session in a foreign repo.
 
 | Probe | Result |
 |---|---|
-| A 90s background job, then the turn ends (`done · 1 shell still running`) | The completion re-invoked the session within 1s |
-| A 600s background job started with an explicit `timeout: 120000`, then the turn ends | The explicit timeout was not applied. The job ran to completion and re-invoked the session within 1s, after about 10 minutes |
-| `claude agents --json` while the session waits on its background job | `status: busy`, `state: working`. `claude_bg_verdict` reads this as `alive` |
+| A `--bg` session with the flag in `--settings` env (as `spawn-orchestrator.sh` does) | `run_in_background` absent; **Monitor available** |
+| Monitor on a script that prints one line after 90s, then the turn ends | The event **re-invoked the session** about 90s later |
+| `claude agents --json` while the session waits on the Monitor | `status: busy`, `state: working`. `claude_bg_verdict` reads this as `alive` |
+| (Earlier, without the flag) a background Bash task completing after a turn ended | Re-invoked the session, including after a ~10 minute wait |
 
 The issue proposed a separate detached supervisor process
-(`nohup` / launchd) that writes a terminal state file. `watch.sh`
-already *is* that supervisor. It polls the state file (ADR-0020) and
-the backend verdict (ADR-0018) until a terminal result. What was
-missing was not a supervisor but a way to wake the Orchestrator when
-it finishes. The probes show that the harness provides one.
+(`nohup` / launchd). That is unnecessary. `watch.sh` already polls the
+state file (ADR-0020) and the backend verdict (ADR-0018) until a
+terminal result. What was missing was a way to wake the Orchestrator
+when it prints that result. A Monitor provides one: each stdout line is
+an event.
 
 ## Decision
 
-1. **The Orchestrator waits with one background `watch.sh` per Worker.**
-   - After spawning issue N, it runs `watch.sh N` with
-     `run_in_background: true` and a chunk large enough to cover the
-     Worker's whole life, for example
-     `CEKERNEL_WATCH_CHUNK_TIMEOUT=86400`. Then it ends its turn.
-   - The completion notification re-invokes it, and it reads the task's
-     output. The output is one JSON line, as today.
-   - `watch.sh` does not change. Its loop budget is already the lesser
-     of the chunk and the remaining Worker budget
-     (`CEKERNEL_WORKER_TIMEOUT`, which `watch.sh` loads from the
-     profile and the Orchestrator may not see). With a chunk at least
-     that budget, the call returns once with a terminal result.
-   - The procedure still handles `watching` (re-launch the background
-     watch). That keeps it correct if the chunk ends up smaller than
-     the effective Worker timeout. It also covers the case where the
-     harness ends a long background command: the docs describe a
-     background time limit in unattended sessions (v2.1.285+), which
-     was not observed in the probes.
-2. **One watch per Worker, not one per batch.** Each Worker's result
+1. **Keep `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.** The three
+   guarantees above stay as they are. Nothing in `spawn.sh`, the
+   Reviewer contract, or the formal model changes.
+2. **The Orchestrator waits with one Monitor per Worker.**
+   - After spawning issue N, it starts a Monitor whose command is
+     `CEKERNEL_WATCH_CHUNK_TIMEOUT=1500 watch.sh N`, with
+     `timeout_ms: 1800000`, and ends its turn.
+   - `watch.sh` prints result JSON on stdout and progress on stderr, so
+     the one event per call is the result line.
+   - The chunk (25 min) is below the Monitor's maximum deadline
+     (30 min). `watch.sh` therefore returns `watching` before the
+     monitor expires.
+   - On `watching`, or on a monitor-expiry notice with no result line,
+     the Orchestrator starts a new Monitor for that issue. On any other
+     result it proceeds as today.
+3. **One Monitor per Worker, not one per batch.** Each Worker's result
    wakes the Orchestrator on its own, so a slot is backfilled as soon as
    its Worker finishes.
-3. **`watch.sh` is the only thing the Orchestrator runs in the
-   background.**
-   - `spawn.sh`, `cleanup-worktree.sh`, `send-signal.sh` and the
-     Reviewer subagent stay foreground. `orchestrator.md` says so
-     explicitly.
-   - Background `watch.sh` calls run alongside these, but never on the
-     same issue. The Orchestrator acts on issue N only after N's watch
-     has returned. Each watch writes only its own issue's state file
-     (`TERMINATED` for `crashed` / `blocked`). Concurrent watches on
-     different issues therefore touch disjoint files.
-   - The slot accounting that `spawn.sh` reads can change during a
-     spawn, but only downward: a watch can mark a Worker `TERMINATED`,
-     never start one. A concurrent watch can only make the guard more
-     conservative. It cannot let an extra Worker through.
-4. **`spawn.sh` serializes itself, so the sequential-Orchestrator
-   assumption no longer carries Hypotheses A and H.**
-   - With the flag gone, a foreground `spawn.sh` that hits its tool
-     timeout would be moved to the background, and the next spawn could
-     overlap it.
-   - Phase 1 makes the slot check and the reservation one critical
-     section, using a per-repository lock built on `mkdir`, which
-     `issue-lock.sh` already uses as its reclaim guard.
-   - The A and H findings were reproduced with bats but never committed
-     (`docs/formal-verification.md`). Phase 1 adds them as regression
-     tests (RED first).
-   - `docs/formal-verification.md` replaces the assumption's basis
-     (flag → lock). The TLA+ model is updated if the lock changes what
-     `Spawn` does atomically (ADR-0022 drift check).
-5. **`spawn-orchestrator.sh` stops setting
-   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.**
-   - Phase 1 makes this change in the same PR as items 1–4.
-   - The same PR updates `docs/claude-code-constraints.md`
-     (Background Tasks) and `orchestrator.md` (Turn Lifetime), so docs
-     and code never disagree.
-   - The Worker Stop guard (ADR-0019) applies only to Workers
-     (`worker-stop-guard.sh`), so letting the Orchestrator end its turn
-     while it waits does not conflict with it.
-6. **The foreground chunk loop stays as the fallback.**
-   `orchestrator.md` keeps the foreground procedure for sessions where
-   `run_in_background` is unavailable. One example is a user's settings
-   that disable background tasks.
-7. **Rollout.**
-   - **Phase 1** (items 1–6) merges only after dogfooding a real
-     Orchestrator in a foreign repo via `--plugin-dir`. The dogfood must
-     cover the unverified points under *Platform Constraints*:
-     - two or more concurrent background watches
-     - a completion arriving while the Reviewer subagent is running
-     - the Orchestrator ending its turn instead of polling
-   - **Phase 2** decides, from real runs, whether a watchdog for lost
-     notifications is needed (see *Negative*). It also decides whether
-     the foreground procedure can leave the default path.
+4. **Only `watch.sh` runs under a Monitor.** Every other script and the
+   Reviewer stay foreground; the flag enforces this for Bash and
+   subagents.
+   - What newly runs concurrently is a set of per-issue watches alongside
+     the Orchestrator's foreground calls.
+   - The Orchestrator acts on issue N only after N's watch has returned,
+     so a watch and a foreground action never target the same issue.
+   - Each watch writes only its own issue's files:
+     - the state file (`TERMINATED` for `crashed` / `blocked`)
+     - its `logs/worker-N.log` lines
+     - `claude stop` of its own session via `backend_stop_confirm`
+   - The count of active Workers that `spawn.sh` reads can only decrease
+     while a watch runs. A stale read can only overcount, so the slot
+     guard never admits more Workers than the limit.
+   - `spawn.sh` itself still never runs concurrently, so Hypotheses A
+     and H stay unreachable.
+5. **`agents/orchestrator.md` gains `Monitor` in `tools`** and a
+   procedure for waiting with it. The foreground chunk procedure stays
+   as the fallback. It applies wherever Monitor is unavailable: the tool
+   missing from the session, or bare mode, which is unverified.
+6. **Rollout.**
+   - **Phase 1** (items 1–5) merges only after dogfooding a real
+     Orchestrator in a foreign repo via `--plugin-dir`, covering the
+     unverified points below.
+   - The same PR updates `docs/claude-code-constraints.md` (Background
+     Tasks) and `orchestrator.md` (Turn Lifetime), so docs and code
+     agree.
+   - **Phase 2** decides from real runs whether the foreground
+     procedure can leave the default path.
 
 ### UNIX Philosophy Alignment
 
 > Rule of Parsimony: "Write a big program only when it is clear by demonstration that nothing else will do."
 
-No new supervisor process or state file. The existing `watch.sh`
-becomes the background job. The only new code is the spawn lock in
-item 4. It is needed because the flag no longer guarantees sequential
-spawns.
+No new process, state file, lock, or script change. `watch.sh` is
+reused as the event source. The change is Orchestrator configuration
+and instructions.
 
 > Rule of Economy: "Programmer time is expensive; conserve it in preference to machine time."
 
 Here the expensive resource is LLM turns. A one-hour Worker goes from
-about seven Orchestrator turns spent only on waiting to one.
+about seven Orchestrator turns spent only on waiting to two or three.
+
+> Rule of Composition: "Design programs to be connected with other programs."
+
+`watch.sh` already emits one JSON line per result. The Monitor treats
+each stdout line as an event, so the two connect with no adapter.
 
 > Rule of Repair: "When you must fail, fail noisily and as soon as possible."
 
-The flag removed in item 5 guarded against an unverified stall and,
-implicitly, against concurrent spawns. The second guarantee moves into
-`spawn.sh` itself (item 4), where a lock fails visibly. The first is
-replaced by an observed platform behavior. Its unverified edges are
-listed below and become dogfood checks, not assumptions.
-
-> Rule of Separation: "Separate policy from mechanism."
-
-`watch.sh` (mechanism) is unchanged. How long to block and whether to
-detach (policy) move to the caller's invocation.
+The flag, which turns the known stall classes into foreground behavior,
+stays in place. The Monitor's 30-minute deadline gives every wait a
+bounded end with a notice. A Worker that produces no result still
+surfaces to the Orchestrator within half an hour.
 
 ### Platform Constraints
 
-Observed on v2.1.346, with one background job and an idle session:
+Observed on v2.1.346:
 
-- **A background-task completion re-invokes a `--bg` session.** This is
-  marked Evolving in `docs/claude-code-constraints.md`. It must be
-  re-checked when the CLI changes how background tasks or `--bg`
-  sessions work.
-- **An explicit `timeout` on a background task was not applied.** The
-  docs describe a separate background time limit in unattended sessions
-  (v2.1.285+). It was not observed and is not relied on: the wait is
-  bounded by `watch.sh`'s Worker timeout, and item 1 handles an early
-  end.
+- **A Monitor event re-invokes a `--bg` session whose turn has ended.**
+  This holds with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` set.
+- **The session is `busy/working` while it waits** (verdict `alive`), so
+  `orchctl` and the scheduler do not mistake a waiting Orchestrator for
+  a finished one.
+- **The Monitor deadline is capped at 30 minutes.** Item 2 sizes the
+  chunk below it.
+
+The Background Tasks section of `docs/claude-code-constraints.md` marks
+these Evolving. They must be re-checked when the CLI changes how
+Monitor or `--bg` sessions work.
 
 Not yet verified (Phase 1 dogfood items):
 
-- several background tasks completing while the session waits
-- a completion arriving mid-turn, for example during the Reviewer
-  subagent
-- behavior across a daemon restart. If the restart drops the background
-  task or its notification, the Orchestrator stalls.
-- notification reliability beyond the two probes. The constraints doc
-  records "known issues" with notifications in general.
+- several Monitors delivering events close together
+- an event arriving mid-turn, for example while the Reviewer subagent
+  runs
+- the monitor-expiry notice re-invoking the session
+- behavior across a daemon restart
+- Monitor availability in plugin mode (`--plugin-dir`) through the
+  agent's `tools` list
+- a real Orchestrator model ending its turn rather than polling
 
 ## Alternatives Considered
 
+### Alternative: Remove the flag and use `run_in_background`
+
+This was the first draft of this ADR. A background Bash task does
+re-invoke the session after it completes. But removing the flag:
+
+- makes subagents (the Reviewer) background by default, breaking
+  ADR-0021's blocking contract;
+- lets a timed-out foreground `spawn.sh` be auto-detached, which
+  reopens Hypotheses A and H. A spawn lock would have to cover the
+  rollback path too;
+- exposes the wait to the unattended-session background time limit,
+  where `watch.sh` is killed without printing a result.
+
+Each of these needs its own replacement. Rejected: it costs three new
+guarantees to save about one more wake per hour than this decision does.
+
 ### Alternative: Detached supervisor process + terminal state file (as proposed in #675)
 
-A `nohup` / launchd process watches the Worker and writes a terminal
-state file. This duplicates `watch.sh` and still needs a way to wake the
-Orchestrator. That wake would itself be a background task waiting on
-the file. It adds a process with its own lifecycle (orphaning, cleanup,
-macOS/Linux differences) for no gain over running `watch.sh` itself in
-the background. Rejected under the Rule of Parsimony.
+This duplicates `watch.sh` and still needs a way to wake the
+Orchestrator. It adds a process with its own lifecycle (orphaning,
+cleanup, macOS/Linux differences). Rejected under the Rule of Parsimony.
 
-### Alternative: Keep the flag and find a narrower switch
+### Alternative: One Monitor for all Workers
 
-Keep the flag for its auto-backgrounding effect and enable only
-`run_in_background`. The docs list no such switch: the flag is the only
-one, and it removes `run_in_background` too. Rejected because it is not
-available.
+A single `watch.sh 4 5` keeps the "all issues return together"
+semantics and so keeps the backfill latency. Per-Worker Monitors cost
+one background task each, bounded by `CEKERNEL_MAX_PROCESSES`. Rejected.
 
-### Alternative: Longer chunks without background tasks
+### Alternative: Keep the foreground chunk loop only
 
-The foreground limit is 600s, so a chunk cannot grow beyond it.
-Rejected because it cannot reach the goal.
-
-### Alternative: One background `watch.sh` for all Workers
-
-This keeps the "all issues return together" semantics and so keeps the
-backfill latency. Per-Worker watches cost one background task each,
-bounded by `CEKERNEL_MAX_PROCESSES`. Rejected.
+Zero risk, but it keeps the cost that #675 is about. It remains as the
+fallback (item 5) rather than the default.
 
 ## Consequences
 
 ### Positive
 
-- Waiting no longer consumes Orchestrator turns: one wake per Worker
-  result instead of one per 540s.
+- Wakes per one-hour Worker drop from about seven to two or three.
 - Slots are backfilled as soon as a Worker finishes.
-- The spawn slot guard becomes safe on its own instead of relying on a
-  session setting, which also covers future callers.
+- Every guarantee that rests on the flag (sequential spawns, foreground
+  Reviewer, no auto-detach) is kept unchanged.
 - `watch.sh`, the state-file protocol (ADR-0020) and the backend verdict
   (ADR-0018) are unchanged.
 
 ### Negative
 
-- **A lost notification is a silent stall, and nothing bounds it
-  automatically.**
-  - Today a stall surfaces within one chunk. After this change, a
-    dropped notification (or a daemon restart that drops the task)
-    leaves the Orchestrator waiting with no timer of its own.
-  - How `claude agents` shows such a session was not observed. If it
-    stays `busy` or `alive`, it looks healthy from outside and hides the
-    stall.
-  - The only trace is indirect: a Worker whose state file is
-    `TERMINATED` but which the Orchestrator never cleans up. A human
-    sees it with `orchctl`.
-  - Phase 2 decides from real runs whether an unattended watchdog
-    (ADR-0016 Phase 3, cron/at) is needed.
-- **Dependence on Evolving platform behavior.** Re-invocation is an
-  observation of v2.1.346, not a documented contract. A CLI change could
-  break the wait. The fallback in item 6 limits the cost.
-- **Concurrency inside one Orchestrator session becomes possible.**
-  Item 3 confines it to per-issue watches, and item 4 makes `spawn.sh`
-  safe against overlapping spawns. Any future script the Orchestrator
-  runs in the background must be checked against the same assumption.
-- **It reverses part of #558 / #702.** The env delivery work from #702
-  (`--settings` env) stays valid. Only this flag's value changes.
+- **A lost event delays the Orchestrator by up to 30 minutes.**
+  - If a Monitor event is dropped, the Orchestrator learns of the result
+    only at the monitor's expiry notice. It then re-checks the issue by
+    starting a new watch, which returns the terminal result at once.
+  - If the expiry notice is also lost (for example, on a daemon
+    restart), the wait is unbounded. How `claude agents` shows such a
+    session was not observed.
+  - Phase 2 decides from real runs whether an external watchdog is
+    needed. It could be built on the cron/at scheduler from ADR-0016
+    Phase 3.
+- **Dependence on Evolving platform behavior.** Monitor re-invocation is
+  an observation of v2.1.346, not a documented contract. The fallback in
+  item 5 limits the cost of a change.
+- **Concurrency inside one Orchestrator session becomes possible.** It is
+  confined to per-issue watches (item 4). Any future script the
+  Orchestrator runs under a Monitor must be checked against the same
+  argument. The sequential-Orchestrator row of
+  `docs/formal-verification.md` is updated to say that only `watch.sh`
+  may run concurrently.
 
 ### Trade-offs
 
-This trades certainty for cost. The chunk loop is safe but spends LLM
-turns on nothing. The background wait is cheap, but its correctness
-rests on a platform behavior that has been observed, not guaranteed.
-It also gives up a sequential-execution guarantee that the flag
-provided implicitly.
-
-The trade is accepted for four reasons:
-- the behavior was observed directly on the current CLI;
-- the guarantee the flag provided implicitly is replaced by an explicit
-  lock;
-- the unverified edges are dogfood gates for Phase 1;
-- the foreground path remains as a fallback.
+This gives up some of the possible saving: one wake per Worker would
+need the flag removed. In return it keeps every guarantee the flag
+provides. A wake every 25 minutes is cheap. A replacement for each
+guarantee would not be: a spawn lock with stale reclaim, a Reviewer
+foreground mechanism, and handling for silent kills at the time limit.
