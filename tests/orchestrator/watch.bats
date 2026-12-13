@@ -614,3 +614,108 @@ teardown() {
   assert_match "state is not TERMINATED (slot still held)" "^RUNNING:" \
     "$(cat "${CEKERNEL_IPC_DIR}/worker-712.state")"
 }
+
+# ── ADR-0025 item 5: --chunk flag, parent liveness, signal cleanup ──
+# Under a Monitor, watch.sh can be killed at the Monitor deadline. A
+# killed watch must leave no watcher behind that could write state later.
+
+# Start watch.sh in the background on a session that stays busy and wait
+# until its per-issue children exist. Sets WATCH_PID and CHILD_PIDS.
+start_busy_watch() {
+  local issue="$1"
+  worker_state_write "$issue" RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-${issue}.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 busy)]"
+  export CEKERNEL_WORKER_TIMEOUT=600 CEKERNEL_STATE_POLL_INTERVAL=1
+  export TMPDIR="${BATS_TEST_TMPDIR}/tmp"
+  mkdir -p "$TMPDIR"
+  bash "$WATCH_SCRIPT" --chunk 60 "$issue" > "${BATS_TEST_TMPDIR}/out" 2>/dev/null &
+  WATCH_PID=$!
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    CHILD_PIDS=$(pgrep -P "$WATCH_PID" || true)
+    [[ -n "$CHILD_PIDS" ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Succeeds when none of the given PIDs is a live (non-zombie) process.
+all_gone() {
+  local pid st
+  for pid in "$@"; do
+    st=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+    st="${st// /}"
+    [[ -z "$st" || "$st" == Z* ]] || return 1
+  done
+}
+
+@test "--chunk overrides CEKERNEL_WATCH_CHUNK_TIMEOUT for one call" {
+  worker_state_write 760 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-760.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 busy)]"
+  export CEKERNEL_WATCH_CHUNK_TIMEOUT=300 CEKERNEL_WORKER_TIMEOUT=600
+  export CEKERNEL_STATE_POLL_INTERVAL=1
+  date +%s > "${CEKERNEL_IPC_DIR}/worker-760.spawned"
+
+  run timeout 30 bash "$WATCH_SCRIPT" --chunk 2 760
+  assert_eq "watch exits 0 at the --chunk boundary" "0" "$status"
+  assert_match "result is watching" '"result":"watching"' "$output"
+}
+
+@test "--chunk rejects a value that is not a positive integer" {
+  local v
+  for v in 0 -5 abc 1.5 ""; do
+    run bash "$WATCH_SCRIPT" --chunk "$v" 761
+    assert_eq "exit 1 for --chunk '${v}'" "1" "$status"
+    assert_match "usage on stderr for '${v}'" "Usage" "$output"
+  done
+}
+
+@test "--chunk without a value is a usage error" {
+  run bash "$WATCH_SCRIPT" --chunk
+  assert_eq "exit 1" "1" "$status"
+  assert_match "usage on stderr" "Usage" "$output"
+}
+
+@test "TERM stops the per-issue watchers, prints nothing, and exits 143" {
+  start_busy_watch 762
+  kill -TERM "$WATCH_PID"
+  local rc=0
+  wait "$WATCH_PID" || rc=$?
+  assert_eq "watch exits 143" "143" "$rc"
+  assert_eq "no result printed" "" "$(cat "${BATS_TEST_TMPDIR}/out")"
+  sleep 1
+  all_gone $CHILD_PIDS
+  assert_eq "result dir removed" "" "$(ls -A "$TMPDIR")"
+}
+
+@test "a watcher whose parent was SIGKILLed exits without writing a result" {
+  start_busy_watch 763
+  kill -KILL "$WATCH_PID"
+  # Do not reap the parent yet: a dead parent may linger as a zombie.
+  sleep 3
+  all_gone $CHILD_PIDS
+  assert_eq "no result file written" "" "$(ls -A "$TMPDIR"/*/ 2>/dev/null)"
+  wait "$WATCH_PID" || true
+}
+
+@test "an orphaned watcher does not write TERMINATED after an in-flight status call returns" {
+  worker_state_write 764 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-764.worker"
+  # Every agents query takes 3s and reports the session gone, which
+  # would normally be recorded as TERMINATED:crashed.
+  mock_bin claude 'if [[ "${1:-}" == agents ]]; then sleep 3; echo "[]"; fi'
+  export CEKERNEL_WORKER_TIMEOUT=600 CEKERNEL_STATE_POLL_INTERVAL=1
+  bash "$WATCH_SCRIPT" --chunk 60 764 > /dev/null 2>&1 &
+  local watch_pid=$!
+  # The first backend check starts at ~1s and is in flight until ~4s.
+  sleep 2
+  kill -KILL "$watch_pid"
+  sleep 4
+  assert_match "state is still RUNNING" "^RUNNING:" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-764.state")"
+  wait "$watch_pid" || true
+}
