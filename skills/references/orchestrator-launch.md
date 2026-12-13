@@ -97,7 +97,7 @@ The script launches a `claude --bg --agent` background session supervised by the
 
 If it fails, read its stderr before doing anything else:
 
-- `may still be running`: an Orchestrator may exist — either this spawn succeeded but its session token could not be captured, or the session dir already holds an earlier launch's metadata (#749). **Do not launch again** — a second Orchestrator would take the same issues. Report the message, including the session dir it names, to the user and stop.
-- `no session created`, or any other failure: no Orchestrator was started. Retry from Step D (a new session); never re-run Step E alone.
+- `may still be running`: an Orchestrator may exist — either this spawn succeeded but a later step (such as capturing its session token) failed, or the session dir already holds an earlier launch's metadata (#749). **Do not launch again** — a second Orchestrator would take the same issues. Report the message, including the session dir it names, to the user and stop.
+- `no session created`, or any other failure: no Orchestrator was started. Lines prefixed `claude:` carry claude's own reason (for example, an untrusted workspace); pass them to the user when the retry cannot fix it. Retry from Step D (a new session); never re-run Step E alone.
 
 On success, the Orchestrator autonomously executes: triage → Worker spawning → completion monitoring → review coordination → merge decision and cleanup.
