@@ -390,7 +390,8 @@ Verified 2026-12-13 (v2.1.346, ADR-0025 Phase 2 S4, #766):
   ADR-0018 verdict for their tokens is `not-listed`. `orchctl gc` treats
   them as verifiably dead: their Workers are recorded as
   `TERMINATED:…:crashed:detected-by-gc`, and the Orchestrator session gets
-  `orchestrator.reaped`, which keeps the records `orchctl resume` needs.
+  `orchestrator.reaped`, which keeps the records `orchctl resume` needs
+  (and the full text of a blocked cause, #792).
 - Nothing inside a session survives this. Recovery after a daemon stop
   is external (`orchctl gc`, then `orchctl resume`).
 
@@ -558,8 +559,9 @@ do not auto-approve):
   session (#776) and decides what is published (#785): the result
   `detail` and the state record — which end up in an issue comment —
   carry `waitingFor`, the tool and the program name only; the full
-  command goes to `<worktree>/.cekernel-blocked-cause` and the worker
-  log (`WORKER_BLOCKED_CAUSE`), cut at 4096 characters
+  command goes to `${CEKERNEL_IPC_DIR}/worker-<issue>.blocked-cause`
+  and the worker log (`WORKER_BLOCKED_CAUSE`), cut at 4096 characters.
+  Nothing is written to the worktree (#792)
 
 ### Subagent Information Propagation
 
