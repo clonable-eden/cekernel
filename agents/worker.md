@@ -65,6 +65,20 @@ SIGNAL=$(phase-transition.sh <issue-number> <state> <detail>) || EXIT=$?
 # exit 0: no signal, state written. exit 3: signal name on stdout — handle it.
 ```
 
+Call it **before** the phase's work begins, not after the work is done.
+
+**Run `phase-transition.sh` as its own Bash call**, and read its exit code before you issue the next command. Chained with `;`, the commands after it run even on exit 3, so a signal is ignored. If you must chain, stop the rest with `|| exit`:
+
+```bash
+# BAD: wait-ci.sh runs even when a signal arrived (exit 3)
+phase-transition.sh <issue-number> WAITING "phase3:ci-waiting"; source load-env.sh; wait-ci.sh <pr-number>
+
+# OK: on exit 3 the call ends here, with the signal name on stdout
+phase-transition.sh <issue-number> WAITING "phase3:ci-waiting" || exit
+source load-env.sh
+wait-ci.sh <pr-number>
+```
+
 | Phase | State | Detail |
 |---|---|---|
 | Phase 0 (plan) | RUNNING | `phase0:plan` |
@@ -110,6 +124,8 @@ git merge --no-edit "origin/$BASE"   # resolve conflicts here, NOT in the PR
 git push -u origin HEAD
 gh pr create --base "$BASE" --title "..." --body "..."
 ```
+
+The merge commit is a commit you author: the commit message rules of the target repository and the user (trailers, format) apply to it too. `--no-edit` keeps git's default message and adds nothing, so when those rules require more, pass the message yourself (`git merge -m "<message>" "origin/$BASE"`).
 
 PR title, body, and issue link format follow the target repository's conventions. Fallback when it defines none: a short title, and a body containing `closes #<issue-number>`, a Summary, and a Test Plan. For cross-repo issues, reference the issue as `<owner/repo>#<issue-number>` in the PR body (auto-close across repos depends on permissions; the Orchestrator handles closure otherwise).
 
