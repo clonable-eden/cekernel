@@ -402,3 +402,95 @@ fi"
   assert_file_exists "marker kept for the remaining record" \
     "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
 }
+
+# ── full text of a blocked cause (#792) ──
+# watch.sh keeps the command a blocked Worker was waiting on in
+# worker-<issue>.blocked-cause. The human who resumes the Worker reads
+# it, so it lives exactly as long as the worktree.
+
+setup_blocked_cause() {
+  local issue="$1"
+  mkdir -p "$CEKERNEL_IPC_DIR"
+  echo "needs: approve Bash: make deploy" > "${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause"
+}
+
+@test "keep=true keeps the blocked cause with the worktree" {
+  local issue="320"
+  setup_worktree "$issue" >/dev/null
+  setup_ipc "$issue"
+  setup_blocked_cause "$issue"
+
+  export CEKERNEL_KEEP_WORKTREE=true
+  run bash "$CLEANUP_SCRIPT" "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "state file removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.state"
+  assert_eq "blocked cause kept" "needs: approve Bash: make deploy" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause")"
+}
+
+@test "default removes the blocked cause with the worktree" {
+  local issue="321"
+  setup_worktree "$issue" >/dev/null
+  setup_ipc "$issue"
+  setup_blocked_cause "$issue"
+
+  run bash "$CLEANUP_SCRIPT" "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "session dir removed with the blocked cause" "$CEKERNEL_IPC_DIR"
+}
+
+@test "keep=true + --force removes the blocked cause with the worktree" {
+  local issue="322"
+  setup_worktree "$issue" >/dev/null
+  setup_ipc "$issue"
+  setup_blocked_cause "$issue"
+
+  export CEKERNEL_KEEP_WORKTREE=true
+  run bash "$CLEANUP_SCRIPT" --force "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "blocked cause removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause"
+}
+
+@test "cleanup leaves the blocked cause of another issue in place" {
+  local issue="323"
+  setup_worktree "$issue" >/dev/null
+  setup_ipc "$issue"
+  setup_blocked_cause "$issue"
+  setup_blocked_cause 324
+
+  run bash "$CLEANUP_SCRIPT" "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "own blocked cause removed" "${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause"
+  assert_file_exists "the other blocked cause kept" "${CEKERNEL_IPC_DIR}/worker-324.blocked-cause"
+}
+
+@test "cleanup keeps the reaped marker while a blocked cause remains" {
+  local issue="325"
+  setup_worktree "$issue" >/dev/null
+  setup_ipc "$issue"
+  setup_blocked_cause "$issue"
+  printf 'verdict=done\nrepo_root=/x\n' > "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+
+  export CEKERNEL_KEEP_WORKTREE=true
+  run bash "$CLEANUP_SCRIPT" "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_file_exists "marker kept for the blocked cause" \
+    "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+}
+
+@test "cleanup that removes the last blocked cause removes the reaped marker and the session dir" {
+  local issue="326"
+  setup_worktree "$issue" >/dev/null
+  setup_blocked_cause "$issue"
+  printf 'verdict=done\nrepo_root=/x\n' > "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
+
+  run bash "$CLEANUP_SCRIPT" "$issue"
+
+  assert_eq "cleanup exits 0" "0" "$status"
+  assert_not_exists "session dir removed with its marker" "$CEKERNEL_IPC_DIR"
+}
