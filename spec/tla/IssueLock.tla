@@ -2,9 +2,15 @@
 (***************************************************************************)
 (* Slice 1 of the TLA+ PoC (#699): issue_lock_acquire only.               *)
 (*                                                                         *)
-(* Models scripts/shared/issue-lock.sh issue_lock_acquire (L85-103) at     *)
-(* the granularity of one filesystem operation per step, so that any      *)
-(* interleaving between concurrent acquirers is explored.                 *)
+(* Models issue_lock_acquire in scripts/shared/issue-lock.sh as it was     *)
+(* before the #701 fix (5235f6f), at the granularity of one filesystem     *)
+(* operation per step, so that any interleaving between concurrent         *)
+(* acquirers is explored.                                                  *)
+(*                                                                         *)
+(* This is the pre-fix directory lock, kept as a witness. The comments     *)
+(* below quote that version, not the current script (the symlink lock,     *)
+(* IssueLockFixed.tla):                                                    *)
+(*   git show 5235f6f^:scripts/shared/issue-lock.sh                        *)
 (*                                                                         *)
 (* Scope: acquire only. No release, no Worker state, no slots.            *)
 (* Expected: MutualExclusion is violated (#701).                          *)
@@ -39,7 +45,7 @@ TypeOK ==
                          "fill2", "ok", "fail"}]
 
 \* _issue_lock_holder_alive: acquirers are alive while running; Dead is not;
-\* an empty holder is treated as dead (issue-lock.sh L58-60).
+\* an empty holder is treated as dead (the `[[ -z "$holder" ]]` guard).
 Alive(h) == h \in Procs
 
 Init ==
@@ -50,7 +56,7 @@ Init ==
 
 Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 
-\* L85: if mkdir "$lock_dir"; then
+\* The first mkdir: if mkdir "$lock_dir"; then
 Mkdir1(p) ==
     /\ pc[p] = "mkdir1"
     /\ IF ~lockDir
@@ -58,7 +64,7 @@ Mkdir1(p) ==
          ELSE UNCHANGED lockDir /\ Goto(p, "checkPid")
     /\ UNCHANGED <<pidFile, seen>>
 
-\* L86-87 / L100-101: echo "$$" > pid; return 0
+\* After each mkdir: echo "$$" > "${lock_dir}/pid"; return 0
 \* `>` is two observable steps: open(O_CREAT|O_TRUNC) then write(2).
 \*
 \* Truncate: creates/empties the pid file. If the directory was removed
@@ -80,41 +86,42 @@ Fill(p, from) ==
     /\ Goto(p, "ok")
     /\ UNCHANGED <<lockDir, seen>>
 
-\* L92: if [[ -f "$pid_file" ]]
+\* if [[ -f "$pid_file" ]]
 CheckPid(p) ==
     /\ pc[p] = "checkPid"
     /\ Goto(p, IF pidFile # NoFile THEN "readPid" ELSE "fail")
     /\ UNCHANGED <<lockDir, pidFile, seen>>
 
-\* L94: holder_pid=$(cat "$pid_file")   -- may read "" if removed meanwhile
+\* holder_pid=$(cat "$pid_file")   -- may read "" if removed meanwhile
 ReadPid(p) ==
     /\ pc[p] = "readPid"
     /\ seen' = [seen EXCEPT ![p] = IF pidFile = NoFile THEN Empty ELSE pidFile]
     /\ Goto(p, "verdict")
     /\ UNCHANGED <<lockDir, pidFile>>
 
-\* L95: if ! _issue_lock_holder_alive "$holder_pid"
+\* if ! _issue_lock_holder_alive "$holder_pid"
 \* (claude agents --json round trip: arbitrarily long, modeled as one step)
 Verdict(p) ==
     /\ pc[p] = "verdict"
     /\ Goto(p, IF Alive(seen[p]) THEN "fail" ELSE "rmPid")
     /\ UNCHANGED <<lockDir, pidFile, seen>>
 
-\* L97: rm -f "$pid_file"
+\* rm -f "$pid_file"
 RmPid(p) ==
     /\ pc[p] = "rmPid"
     /\ pidFile' = NoFile
     /\ Goto(p, "rmdir")
     /\ UNCHANGED <<lockDir, seen>>
 
-\* L98: rmdir "$lock_dir" 2>/dev/null || true   -- succeeds only if empty
+\* rmdir "$lock_dir" 2>/dev/null || true   -- succeeds only if empty
 Rmdir(p) ==
     /\ pc[p] = "rmdir"
     /\ lockDir' = IF lockDir /\ pidFile = NoFile THEN FALSE ELSE lockDir
     /\ Goto(p, "mkdir2")
     /\ UNCHANGED <<pidFile, seen>>
 
-\* L99: if mkdir "$lock_dir"; then ... else fall through to L106 (return 1)
+\* The second mkdir, after the stale lock is removed:
+\* if mkdir "$lock_dir"; then ... else fall through to the final `return 1`
 Mkdir2(p) ==
     /\ pc[p] = "mkdir2"
     /\ IF ~lockDir
