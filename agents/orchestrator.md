@@ -341,7 +341,7 @@ Session: <stopped (confirmed by watch.sh before it recorded blocked) | what step
 Worktree: `.worktrees/issue/<N>-<slug>` (kept — it may hold unpushed commits)
 
 ### Actions
-- **Resume**: first resolve the permission named in the cause — the full command is in the `full text:` file, on the machine that ran the Worker (`${CEKERNEL_VAR_DIR}` defaults to `~/.local/var/cekernel`, see envs/README.md) (allow it in the settings the Worker session loads, or be ready to approve it with `claude attach`) — otherwise the Worker stalls on the same call again. Then run `spawn-worker.sh --resume <issue>`. No Orchestrator watches the resumed Worker: review, merge and cleanup are manual (docs/internals.md, "Resuming a Blocked Worker")
+- **Resume**: first resolve the permission named in the cause — the full command is in the `full text:` file, on the machine that ran the Worker; `${CEKERNEL_VAR_DIR}` is the cekernel var directory, `~/.local/var/cekernel` unless it was set (envs/README.md) (allow it in the settings the Worker session loads, or be ready to approve it with `claude attach`) — otherwise the Worker stalls on the same call again. Then run `spawn-worker.sh --resume <issue>`. No Orchestrator watches the resumed Worker: review, merge and cleanup are manual (docs/internals.md, "Resuming a Blocked Worker")
 - **Give up**: `cleanup-worktree.sh <issue> && source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <issue>` (deletes the worktree and its unpushed commits)
 EOF
 ```
