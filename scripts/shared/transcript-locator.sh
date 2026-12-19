@@ -24,11 +24,14 @@
 #     — Returns 1 if no transcripts found (error on stderr)
 #
 #   transcript_locate_orchestrator_by_issue <issue-number> [var-dir] [claude-home] [project-slug]
-#     — Find Orchestrator transcripts by scanning .spawned files for session reverse lookup
+#     — Find Orchestrator transcripts by issue number
 #     — Scans ${var-dir}/ipc/*/{worker,reviewer}-{N}.spawned to find session IDs
-#     — Supports both subagent path (legacy) and agentSetting scan (claude -p)
+#     — Falls back to scanning one project (project-slug, else the current
+#       git repository's) for an orchestrator transcript whose launch prompt
+#       lists the issue; this works after `orchctl gc` reclaimed the IPC
+#       directory (#778)
 #     — Outputs one path per line to stdout
-#     — Returns 1 if no .spawned files or no transcripts found
+#     — Returns 1 if no transcripts found (the reason on stderr)
 #
 #   transcript_locate_reviewer <issue-number> [var-dir] [claude-home] [project-slug]
 #     — Find Reviewer subagent transcripts by issue number (#770)
@@ -148,27 +151,40 @@ transcript_locate_orchestrator() {
   fi
 }
 
-# _transcript_find_orchestrator_jsonl <project-dir>
-# Scans top-level JSONL files in a project directory for orchestrator agentSetting.
-# claude -p --agent orchestrator creates JSONL files whose first line contains:
+# _transcript_orchestrator_for_issue <project-dir> <issue-number>
+# Prints each top-level transcript in <project-dir> that is an Orchestrator's
+# and whose launch prompt lists <issue-number>. A transcript is an
+# Orchestrator's when its first line's agentSetting ends in "orchestrator"
+# (matches the plugin-namespaced "cekernel:orchestrator" too):
 #   {"type":"agent-setting","agentSetting":"orchestrator",...}
-# Returns matching file paths to stdout. Returns 1 if none found.
-_transcript_find_orchestrator_jsonl() {
-  local project_dir="${1:?Usage: _transcript_find_orchestrator_jsonl <project-dir>}"
-  local found=0
-
-  while IFS= read -r -d '' jsonl_file; do
-    # Check first line for orchestrator agentSetting
-    local first_line
-    first_line=$(head -1 "$jsonl_file" 2>/dev/null) || continue
-    if echo "$first_line" | grep -q '"agentSetting"' 2>/dev/null \
-       && echo "$first_line" | grep -q '"orchestrator"' 2>/dev/null; then
-      echo "$jsonl_file"
-      found=$((found + 1))
-    fi
+# The issue comes from the first "Process the following issues: #N title,
+# #M title, ..." line, the prompt format skills/references/orchestrator-launch.md
+# prescribes (changing that format breaks this match). Only the number that
+# starts a list item counts, so a "#N" inside another issue's title does not.
+# Returns 1 when none is found.
+_transcript_orchestrator_for_issue() {
+  local project_dir="$1" issue_number="$2" found=0 jsonl
+  while IFS= read -r -d '' jsonl; do
+    head -1 "$jsonl" 2>/dev/null | grep -q '"agentSetting" *: *"[^"]*orchestrator"' || continue
+    # The prompt is JSON-encoded, so its first line ends at a literal \n
+    grep -m1 'Process the following issues: ' "$jsonl" 2>/dev/null \
+      | sed -e 's/.*Process the following issues: //' -e 's/\\n.*//' \
+      | grep -Eq "(^|, )#${issue_number}([^0-9]|\$)" || continue
+    echo "$jsonl"
+    found=$((found + 1))
   done < <(find "$project_dir" -maxdepth 1 -name "*.jsonl" -print0 2>/dev/null | sort -z)
 
   [[ "$found" -gt 0 ]]
+}
+
+# _transcript_current_repo_slug
+# Prints the Claude Code project slug of the current git repository's main
+# checkout (worktrees map to it). Claude Code maps every non-alphanumeric
+# character of the path to "-". Returns 1 outside a git repository.
+_transcript_current_repo_slug() {
+  local common_dir
+  common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  (cd "$(dirname "$common_dir")" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
 }
 
 # _transcript_derive_main_project_slug <issue-number> <projects-dir>
@@ -205,7 +221,7 @@ _transcript_derive_main_project_slug() {
 }
 
 # transcript_locate_orchestrator_by_issue <issue-number> [var-dir] [claude-home] [project-slug]
-# Finds Orchestrator transcripts by scanning .spawned files for session reverse lookup.
+# Finds Orchestrator transcripts for an issue.
 # spawn.sh creates {agent-type}-{N}.spawned in the IPC directory on successful spawn.
 # This function scans ${var-dir}/ipc/*/{worker,reviewer}-{N}.spawned to discover
 # which session(s) handled the given issue, then locates orchestrator transcripts
@@ -216,8 +232,12 @@ _transcript_derive_main_project_slug() {
 #      which searches <project>/<session>/subagents/*.jsonl
 #   2. UUID lookup: Read orchestrator.claude-session-id from the session's IPC dir
 #      to get the Claude Code UUID, then find <project>/<UUID>.jsonl directly
-#   3. agentSetting scan: When orchestrator.spawned exists, scan main project dir
-#      for JSONL files with orchestrator agentSetting (broadest, slowest)
+#   3. Prompt scan (#778): scan one project for orchestrator transcripts whose
+#      launch prompt lists the issue. Needs no IPC record, so it still works
+#      after `orchctl gc` reclaimed the session's IPC directory. Issue numbers
+#      repeat across repositories, so the scan stays inside one project:
+#      project-slug if given, else the current git repository's. With
+#      neither, the scan is skipped rather than widened.
 transcript_locate_orchestrator_by_issue() {
   local issue_number="${1:?Usage: transcript_locate_orchestrator_by_issue <issue-number> [var-dir] [claude-home] [project-slug]}"
   local var_dir="${2:-${CEKERNEL_VAR_DIR:-$HOME/.local/var/cekernel}}"
@@ -232,10 +252,6 @@ transcript_locate_orchestrator_by_issue() {
 
   local projects_dir="${claude_home}/projects"
   local ipc_base="${var_dir}/ipc"
-  if [[ ! -d "$ipc_base" ]]; then
-    echo "No IPC directory found: ${ipc_base}" >&2
-    return 1
-  fi
 
   # Scan for .spawned files matching the issue number
   # Pattern: ${ipc_base}/*/{worker,reviewer}-{issue_number}.spawned
@@ -244,7 +260,6 @@ transcript_locate_orchestrator_by_issue() {
   local uuid_file
   uuid_file=$(mktemp /tmp/cekernel-orch-uuids.XXXXXX)
   local found_spawned=0
-  local has_orch_spawned=0
 
   while IFS= read -r -d '' spawned_file; do
     found_spawned=$((found_spawned + 1))
@@ -257,10 +272,6 @@ transcript_locate_orchestrator_by_issue() {
     if ! grep -qxF "$session_id" "$seen_file" 2>/dev/null; then
       echo "$session_id" >> "$seen_file"
     fi
-    # Check for orchestrator.spawned in the same session directory
-    if [[ -f "${session_dir}/orchestrator.spawned" ]]; then
-      has_orch_spawned=1
-    fi
     # Collect Claude Code UUID from orchestrator.claude-session-id if present
     local orch_uuid_file="${session_dir}/orchestrator.claude-session-id"
     if [[ -f "$orch_uuid_file" ]]; then
@@ -271,12 +282,6 @@ transcript_locate_orchestrator_by_issue() {
       fi
     fi
   done < <(find "$ipc_base" -maxdepth 2 \( -name "worker-${issue_number}.spawned" -o -name "reviewer-${issue_number}.spawned" \) -print0 2>/dev/null)
-
-  if [[ "$found_spawned" -eq 0 ]]; then
-    rm -f "$seen_file" "$uuid_file"
-    echo "No .spawned files found for issue #${issue_number}" >&2
-    return 1
-  fi
 
   # Strategy 1: Pass session IDs to transcript_locate_orchestrator
   # (handles both direct JSONL and legacy subagent paths)
@@ -312,25 +317,33 @@ transcript_locate_orchestrator_by_issue() {
 
   rm -f "$uuid_file"
 
-  # Strategy 3 (claude -p model): agentSetting-based scan
-  # When orchestrator.spawned exists but no transcripts found via session ID or UUID,
-  # scan the main project directory for JSONL files with orchestrator agentSetting.
-  if [[ "$any_found" -eq 0 && "$has_orch_spawned" -eq 1 ]]; then
-    local main_slug="$project_slug"
-    if [[ -z "$main_slug" ]]; then
-      main_slug=$(_transcript_derive_main_project_slug "$issue_number" "$projects_dir") || true
+  # Strategy 3: prompt scan of one project
+  local ipc_reason scan_reason=""
+  if [[ "$found_spawned" -eq 0 ]]; then
+    ipc_reason="no .spawned record under ${ipc_base} (reclaimed by orchctl gc?)"
+  else
+    ipc_reason="the sessions recorded under ${ipc_base} resolve to no transcript"
+  fi
+
+  if [[ "$any_found" -eq 0 ]]; then
+    local scan_slug="$project_slug"
+    if [[ -z "$scan_slug" ]]; then
+      scan_slug=$(_transcript_current_repo_slug) || true
     fi
 
-    if [[ -n "$main_slug" ]]; then
-      local main_project_dir="${projects_dir}/${main_slug}"
-      if [[ -d "$main_project_dir" ]] && _transcript_find_orchestrator_jsonl "$main_project_dir"; then
-        any_found=1
-      fi
+    if [[ -z "$scan_slug" ]]; then
+      scan_reason="project unknown (no project-slug, not in a git repository), prompt scan skipped"
+    elif [[ ! -d "${projects_dir}/${scan_slug}" ]]; then
+      scan_reason="no project dir ${projects_dir}/${scan_slug}, prompt scan skipped"
+    elif _transcript_orchestrator_for_issue "${projects_dir}/${scan_slug}" "$issue_number"; then
+      any_found=1
+    else
+      scan_reason="no orchestrator transcript in ${projects_dir}/${scan_slug} lists the issue in its prompt"
     fi
   fi
 
   if [[ "$any_found" -eq 0 ]]; then
-    echo "No Orchestrator transcripts found for issue #${issue_number} (sessions checked from .spawned files)" >&2
+    echo "No Orchestrator transcripts found for issue #${issue_number}: ${ipc_reason}; ${scan_reason}" >&2
     return 1
   fi
 }
@@ -402,11 +415,7 @@ transcript_locate_reviewer() {
   # Strategy 2: scan the subagent dirs of one project
   if [[ "$any_found" -eq 0 ]]; then
     if [[ -z "$project_slug" ]]; then
-      local common_dir
-      if common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-        # Claude Code maps every non-alphanumeric character to "-"
-        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
-      fi
+      project_slug=$(_transcript_current_repo_slug) || true
     fi
     if [[ -n "$project_slug" && -d "${projects_dir}/${project_slug}" ]]; then
       while IFS= read -r -d '' dir; do

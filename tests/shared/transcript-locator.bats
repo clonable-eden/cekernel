@@ -99,6 +99,138 @@ setup() {
   assert_match "finds orchestrator transcript" "agent-010\.jsonl" "$output"
 }
 
+# ── Orchestrator prompt scan (#778) ──
+# `orchctl gc` reclaims the IPC directory, and the .spawned records with
+# it. The Orchestrator transcript is then found by its agentSetting and
+# the issue list in its launch prompt.
+
+MAIN_PROJECT="-Users-t-repo"
+
+# make_orchestrator <project-slug> <uuid> <agent-setting> <issue-list>
+make_orchestrator() {
+  local dir="${CLAUDE_HOME}/projects/$1"
+  mkdir -p "$dir"
+  {
+    printf '{"type":"agent-setting","agentSetting":"%s","sessionId":"%s"}\n' "$3" "$2"
+    printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$2"
+    printf '{"type":"user","message":{"role":"user","content":"Process the following issues: %s\\nExecution order: in parallel\\n\\nEnvironment bootstrap (run at the start of every Bash call):\\n  source \\"/var/ipc/env.sh\\" && verify-env.sh"}}\n' "$4"
+  } > "${dir}/$2.jsonl"
+}
+
+@test "locate_orchestrator_by_issue finds the transcript by its prompt after gc removed the .spawned records" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#42 fix: widget"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "found by prompt" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue finds the transcript by its prompt when the IPC base dir is gone" {
+  rm -rf "$VAR_DIR"
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#42 fix: widget"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "found by prompt" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue returns only the Orchestrator whose prompt lists the issue" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#41 feat: a, #42 fix: widget, #43 docs: b"
+  make_orchestrator "$MAIN_PROJECT" "$OTHER_UUID" orchestrator "#44 feat: c"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the issue-42 orchestrator" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue does not match an issue number that is part of another" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#219 fix: a, #1421 fix: b"
+
+  run transcript_locate_orchestrator_by_issue 21 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 1 for 21" "1" "$status"
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 1 for 42" "1" "$status"
+}
+
+@test "locate_orchestrator_by_issue does not match an issue that another issue's title mentions" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#50 fix: follow-up of #42"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_orchestrator_by_issue matches the plugin-namespaced orchestrator" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" "cekernel:orchestrator" "#42 fix: widget"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "found by prompt" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue ignores a non-Orchestrator session with the same prompt" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" worker "#42 fix: widget"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_orchestrator_by_issue ignores another repository's issue with the same number" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#42 fix: widget"
+  make_orchestrator "-Users-t-other" "$OTHER_UUID" orchestrator "#42 feat: unrelated"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only this repository's orchestrator" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue derives the project from the current git repository" {
+  local repo="${BATS_TEST_TMPDIR}/work.d/my_repo"
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  local slug
+  slug=$(cd "$repo" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
+  make_orchestrator "$slug" "$ORCH_UUID" orchestrator "#42 fix: widget"
+  make_orchestrator "-Users-t-other" "$OTHER_UUID" orchestrator "#42 feat: unrelated"
+
+  cd "$repo"
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the current repository's orchestrator" "${CLAUDE_HOME}/projects/${slug}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue does not scan other projects when the project cannot be determined" {
+  make_orchestrator "-Users-t-other" "$OTHER_UUID" orchestrator "#42 feat: unrelated"
+  mkdir -p "${BATS_TEST_TMPDIR}/nogit"
+
+  cd "${BATS_TEST_TMPDIR}/nogit"
+  GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR" run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
+@test "locate_orchestrator_by_issue filters by issue even when the session recorded orchestrator.spawned" {
+  touch "${IPC_DIR}/worker-42.spawned" "${IPC_DIR}/orchestrator.spawned"
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#42 fix: widget"
+  make_orchestrator "$MAIN_PROJECT" "$OTHER_UUID" orchestrator "#44 feat: c"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 0" "0" "$status"
+  assert_eq "only the issue-42 orchestrator" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}/${ORCH_UUID}.jsonl" "$output"
+}
+
+@test "locate_orchestrator_by_issue names the IPC dir and the scanned project when nothing is found" {
+  make_orchestrator "$MAIN_PROJECT" "$ORCH_UUID" orchestrator "#44 feat: c"
+
+  run transcript_locate_orchestrator_by_issue 42 "$VAR_DIR" "$CLAUDE_HOME" "$MAIN_PROJECT"
+  assert_eq "exit 1" "1" "$status"
+  assert_match "names the IPC dir without a record" "${VAR_DIR}/ipc" "$output"
+  assert_match "names the scanned project dir" "${CLAUDE_HOME}/projects/${MAIN_PROJECT}" "$output"
+}
+
+@test "locate_orchestrator_by_issue rejects a non-numeric issue number" {
+  run transcript_locate_orchestrator_by_issue abc "$VAR_DIR" "$CLAUDE_HOME"
+  assert_eq "exit 1" "1" "$status"
+}
+
 # ── Reviewer subagent transcripts (#770) ──
 # The Reviewer runs as an Orchestrator subagent (ADR-0012 Amendment 2), so
 # its transcript lives under <project>/<orchestrator UUID>/subagents/ with
