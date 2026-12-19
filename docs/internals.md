@@ -124,18 +124,30 @@ stays on the machine that ran the Worker (#785):
 | Where | What | Lifetime |
 |-------|------|----------|
 | Escalation comment on the issue | `Cause:` block — the summary, with the path of the full text | permanent |
-| `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; tool: <Tool>; program: <program>; full text: <path>)` | the Orchestrator's transcript |
+| `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; tool: <Tool>; program: <program>; full text: ${CEKERNEL_VAR_DIR}/ipc/<session-id>/worker-<issue>.blocked-cause)` | the Orchestrator's transcript |
 | `worker-<issue>.state` | `TERMINATED:<timestamp>:blocked:<detail>` (the same summary) | until the escalation cleanup deletes it |
 | `${CEKERNEL_IPC_DIR}/worker-<issue>.blocked-cause` | **full text**: `waitingFor`, tool, program, and the command as it was asked | as long as the worktree is kept; the next stall overwrites it |
 | `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | **full text** on one line: `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: approve <Tool>: <input>` | as long as the file above is kept; then until `orchctl gc` sweeps the log |
 
 `program:` is left out when the tool is not Bash or the command does not
 start with a plain program name (e.g. `TOKEN=… curl …`). `full text:`
-names the worker log when the file could not be written. The full text
+names the worker log
+(`${CEKERNEL_VAR_DIR}/ipc/<session-id>/logs/worker-<issue>.log`) when the
+file could not be written. The full text
 is cut at 4096 characters, and says so when it was cut. In the worker log
 a newline inside the command is written as a literal `\n`. `cause not
 available` means neither `waitingFor` nor the job state file could be
 read; the session then has to be caught while it is blocked (step 3).
+
+An absolute path would publish the user name and the directory layout
+of the machine that ran the Worker. So the summary names the full text
+with the variable name as is — `${CEKERNEL_VAR_DIR}`, never expanded —
+followed by `ipc/<session-id>/`, which tells the sessions apart
+(`${CEKERNEL_IPC_DIR}` would hide the session ID). The default of
+`CEKERNEL_VAR_DIR` is in [`envs/README.md`](../envs/README.md). The
+comment names the worktree the same way, relative to the repository
+root: `.worktrees/issue/<N>-<slug>` (#802). The worker log and the files
+in the IPC directory stay on the machine and keep real paths.
 
 `worker-<issue>.blocked-cause` is created readable by its owner only. It
 is in the IPC directory, outside the repository, and nothing is written
