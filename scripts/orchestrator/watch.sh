@@ -222,7 +222,9 @@ watch_one() {
             stop_result=$(backend_stop_confirm "$issue" worker)
             parent_alive || exit 0
             if [[ "$stop_result" != "stopped" ]]; then
-              result="{\"issue\":${issue},\"result\":\"error\",\"detail\":\"blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone\"}"
+              result=$(jq -cn --argjson issue "$issue" \
+                --arg detail "blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone (cause: ${blocked_cause})" \
+                '{issue: $issue, result: "error", detail: $detail}')
               echo "Error: issue #${issue} blocked session could not be stopped (${stop_result}) — escalating." >&2
               log_event "$issue" "WORKER_BLOCKED_STOP_FAILED" "issue=#${issue} stop=${stop_result}"
               break
