@@ -45,7 +45,7 @@ scripts/orchestrator/watch-logs.sh 4           # Specific Worker
 ### Log Lifecycle
 
 - **Creation**: `spawn.sh` creates on Worker spawn
-- **Writing**: `spawn.sh` (SPAWN), `notify-complete.sh` (COMPLETE/FAILED), `watch.sh` (supervision events, e.g. `WORKER_BLOCKED_CAUSE` — what a blocked session was waiting for, #776)
+- **Writing**: `spawn.sh` (SPAWN), `notify-complete.sh` (COMPLETE/FAILED), `watch.sh` (supervision events, e.g. `WORKER_BLOCKED_CAUSE` — what a blocked session was waiting for, with the full text of the pending command, #776, #785)
 - **Deletion**: `cleanup-worktree.sh` deletes during worktree cleanup
 
 ## Transcript Discovery
@@ -115,16 +115,30 @@ Orchestrator is decided in #779.
 afterwards neither `claude agents --json` nor the transcript has it
 (see `claude-code-constraints.md`, Background Agent Sessions).
 
+The pending command can hold secrets, and an issue comment may be
+public. So the places that reach the issue carry a summary — the tool,
+and for Bash the program name, never an argument — and the full command
+stays on the machine that ran the Worker (#785):
+
 | Where | What | Lifetime |
 |-------|------|----------|
-| Escalation comment on the issue | `Cause:` block | permanent |
-| `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; needs: approve <Tool>: <input>)` | the Orchestrator's transcript |
-| `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: …` | until `orchctl gc` sweeps the log |
-| `worker-<issue>.state` | `TERMINATED:<timestamp>:blocked:<detail>` | until the escalation cleanup deletes it |
+| Escalation comment on the issue | `Cause:` block — the summary, with the path of the full text | permanent |
+| `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; tool: <Tool>; program: <program>; full text: <path>)` | the Orchestrator's transcript |
+| `worker-<issue>.state` | `TERMINATED:<timestamp>:blocked:<detail>` (the same summary) | until the escalation cleanup deletes it |
+| `<worktree>/.cekernel-blocked-cause` | **full text**: `waitingFor`, tool, program, and the command as it was asked | as long as the worktree is kept; the next stall overwrites it |
+| `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | **full text** on one line: `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: approve <Tool>: <input>` | until `orchctl gc` sweeps the log |
 
-A newline inside the command is written as a literal `\n`. `cause not
-available` means the job state file could not be read; the session then
-has to be caught while it is blocked (step 3).
+`program:` is left out when the tool is not Bash or the command does not
+start with a plain program name (e.g. `TOKEN=… curl …`). `full text:`
+names the worker log when the worktree could not be found. The full text
+is cut at 4096 characters, and says so when it was cut. In the worker log
+a newline inside the command is written as a literal `\n`. `cause not
+available` means neither `waitingFor` nor the job state file could be
+read; the session then has to be caught while it is blocked (step 3).
+
+`.cekernel-blocked-cause` is created readable by its owner only and is
+covered by the `.cekernel*` entry that the target repository's
+`.gitignore` needs for the other runtime files, so it is not committed.
 
 **2. Resolve the permission.** Either allow the tool call in the settings
 the Worker session loads (the target repository's
