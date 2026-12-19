@@ -278,9 +278,9 @@ bats --jobs "$(nproc)" --no-parallelize-within-files --recursive tests/         
 
 A single file needs neither flag: `bats tests/shared/session-id.bats`.
 
-Because files run concurrently, a test must not share state with another file:
-no fixed paths under `/tmp`, and `CEKERNEL_VAR_DIR` and other state directories
-go under `BATS_TEST_TMPDIR` (see [Test Isolation](#test-isolation)).
+Because files run concurrently, a test must not share state with another file.
+[Test Isolation](#test-isolation) says where a test's session ID and state
+directories go.
 
 Tests are written as `.bats` files. Naming: one `.bats` file per
 script under test, named after the script (e.g. `tests/shared/session-id.bats`
@@ -357,6 +357,21 @@ setup() {
 
 teardown() {
   rm -rf "$CEKERNEL_IPC_DIR"
+}
+```
+
+Put every directory a test creates (`CEKERNEL_VAR_DIR`, temporary git
+repositories, and so on) under `BATS_TEST_TMPDIR` or a `mktemp -d` directory.
+Both give each test its own directory. Do not create files at a fixed path such
+as `/tmp/cekernel-test`: test files run concurrently and would share it.
+
+New tests should use `BATS_TEST_TMPDIR`, because bats removes it after the test.
+A test that uses `mktemp -d` must remove the directory itself.
+
+```bash
+setup() {
+  export CEKERNEL_VAR_DIR="${BATS_TEST_TMPDIR}/var"
+  mkdir -p "$CEKERNEL_VAR_DIR"
 }
 ```
 
