@@ -833,9 +833,7 @@ EOF"
   assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
   local state_record
   state_record=$(cat "${CEKERNEL_IPC_DIR}/worker-730.state")
-  assert_match "the state record names the session's file" \
-    "full text: [$]{CEKERNEL_VAR_DIR}/ipc/${CEKERNEL_SESSION_ID}/worker-730.blocked-cause" \
-    "$state_record"
+  [[ "$state_record" == *"full text: $(published_ipc_dir)/worker-730.blocked-cause"* ]]
   [[ "$output" != *"${CEKERNEL_IPC_DIR}"* ]]
   [[ "$output" != *"${HOME}"* ]]
   [[ "$state_record" != *"${HOME}"* ]]
