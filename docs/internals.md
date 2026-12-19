@@ -153,9 +153,27 @@ The file lives as long as the worktree:
   ended keeps its directory, marked with `orchestrator.reaped`, until
   then. Run gc from another repository, or outside one, and it keeps
   them.
+- `orchctl gc` never removes it from a session that has no Orchestrator
+  session token (`orchestrator.claude-session-id`): an Orchestrator that
+  was started interactively, or one whose token capture failed. gc
+  cannot tell whether such an Orchestrator is alive, so it writes no
+  `orchestrator.reaped` marker and the rule above never applies. On
+  every run, `--dry-run` included, it reports the file instead (#795):
+
+  ```
+  gc: blocked cause kept in a session without a token: <path> (worktree: <state>) — remove it and the worker log <log> by hand once the permission is resolved
+  ```
+
+  `<state>` is `none`, the path of the worktree, or `unknown` when the
+  session records no repo root (`orchestrator.repo-root`, written only
+  by `spawn-orchestrator.sh`). Delete the file and the worker log once
+  the permission is resolved. Resume records (`crashed*`,
+  `cancelled:SUSPEND*`) left in such a session are reported the same
+  way, as `gc: resume record kept in a session without a token: …`.
 - The cleanup in step 5 runs under the resumed Worker's session, so it
   does not reach the file of the session that escalated: the next
-  `orchctl gc` removes it.
+  `orchctl gc` removes it, or reports it when that session has no
+  token.
 
 **2. Resolve the permission.** Either allow the tool call in the settings
 the Worker session loads (the target repository's
