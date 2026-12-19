@@ -667,7 +667,7 @@ EOF"
     "$(wc -l < "${CEKERNEL_IPC_DIR}/worker-721.state" | tr -d ' ')"
 }
 
-@test "watch logs the cause even when the blocked session survives the stop" {
+@test "watch reports and logs the cause even when the blocked session survives the stop" {
   worker_state_write 722 RUNNING "phase1:implement"
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-722.worker"
   mock_claude_enqueue_agents \
@@ -679,6 +679,8 @@ EOF"
   assert_match "the worker log keeps the cause" \
     "WORKER_BLOCKED_CAUSE .*needs: approve Bash: make deploy" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-722.log")"
+  assert_match "the error detail names the cause" "needs: approve Bash: make deploy" \
+    "$(echo "$output" | jq -r '.detail')"
 }
 
 @test "watch still reports blocked when the cause cannot be read" {
