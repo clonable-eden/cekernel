@@ -46,6 +46,10 @@
 #     predicate consumer, ADR-0018 Amendment 1 Decision 3). Boolean
 #     projection — callers that need a degradation policy for
 #     query-failed / unknown-value must use bg_session_status instead.
+#   bg_session_blocked_cause <issue> [type]
+#     Echoes what a blocked session is waiting for (one line, see
+#     claude_bg_blocked_cause). Exit 1 with no output when there is no
+#     handle or nothing is known. Call it before bg_session_stop.
 #   bg_session_stop <issue> [type]
 #     Stops the session(s) via the claude-bg stop primitive. Never fails.
 
@@ -200,6 +204,16 @@ bg_session_alive() {
     done
     return 1
   fi
+}
+
+# bg_session_blocked_cause <issue> [type]
+bg_session_blocked_cause() {
+  local issue="$1"
+  local type="${2:-}"
+
+  local token
+  token=$(bg_session_get_handle "$issue" "$type" 2>/dev/null) || return 1
+  claude_bg_blocked_cause "$token"
 }
 
 # bg_session_stop <issue> [type]
