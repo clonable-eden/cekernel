@@ -29,8 +29,9 @@
 #      session is stopped (#776). The result detail and the state
 #      record end up in an issue comment, so they name the tool and the
 #      program only. The full command stays local: in
-#      <worktree>/.cekernel-blocked-cause and in the worker log
-#      (WORKER_BLOCKED_CAUSE), cut at BLOCKED_CAUSE_MAX_CHARS (#785)
+#      ${CEKERNEL_IPC_DIR}/worker-<issue>.blocked-cause and in the
+#      worker log (WORKER_BLOCKED_CAUSE), cut at BLOCKED_CAUSE_MAX_CHARS
+#      (#785). It is never written to the worktree (#792)
 #
 # Chunk-based foreground model (#630):
 #   The Bash tool has a 600s hard timeout. watch.sh self-limits each
@@ -75,7 +76,6 @@ CHUNK_TIMEOUT="${CHUNK_OVERRIDE:-${CEKERNEL_WATCH_CHUNK_TIMEOUT:-540}}"
 STATE_POLL_INTERVAL="${CEKERNEL_STATE_POLL_INTERVAL:-5}"
 POLL_INTERVAL="${CEKERNEL_POLL_INTERVAL:-30}"
 QUERY_RETRY_MAX="${CEKERNEL_WATCH_QUERY_RETRY_MAX:-3}"
-BLOCKED_CAUSE_FILENAME=".cekernel-blocked-cause"
 BLOCKED_CAUSE_MAX_CHARS=4096
 
 # ── Helper: build result JSON from state file ──
@@ -101,8 +101,8 @@ log_event() {
 # blocked_cause_record <issue> <cause-json>
 # <cause-json> is the backend_worker_blocked_cause report (may be empty).
 # Its `needs` field is the text of a command that was never approved and
-# can hold secrets: it is written to the worktree and the worker log
-# only. stdout is the one-line summary for the result detail and the
+# can hold secrets: it is written to the IPC directory and the worker
+# log only. stdout is the one-line summary for the result detail and the
 # state record: waitingFor, tool, program, and where the full text is.
 blocked_cause_record() {
   local issue="$1" cause_json="$2"
@@ -144,7 +144,7 @@ blocked_cause_record() {
     needs="${needs:0:$BLOCKED_CAUSE_MAX_CHARS}"
   fi
 
-  local where="not kept (no worktree, no worker log)"
+  local where="not kept (no IPC directory, no worker log)"
   local needs_line="${needs//$'\r'/}"
   needs_line="${needs_line//$'\n'/\\n}"
   needs_line="${needs_line//$'\t'/ }"
@@ -154,27 +154,21 @@ blocked_cause_record() {
     where="${CEKERNEL_IPC_DIR}/logs/worker-${issue}.log (WORKER_BLOCKED_CAUSE)"
   fi
 
-  local worktree
-  worktree=$(git worktree list --porcelain 2>/dev/null \
-    | sed -n 's/^worktree //p' \
-    | grep "/issue/${issue}-" \
-    | head -1) || true
-  if [[ -n "$worktree" && -d "$worktree" ]]; then
-    local cause_file="${worktree}/${BLOCKED_CAUSE_FILENAME}"
-    if (
-      umask 077
-      {
-        echo "issue: #${issue}"
-        echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "waitingFor: ${waiting_for:-unknown}"
-        echo "tool: ${tool:-unknown}"
-        echo "program: ${program:-unknown}"
-        echo "needs${truncated}:"
-        printf '%s\n' "$needs"
-      } > "$cause_file"
-    ) 2>/dev/null; then
-      where="$cause_file"
-    fi
+  local cause_file="${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause"
+  if (
+    umask 077
+    rm -f "$cause_file"
+    {
+      echo "issue: #${issue}"
+      echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      echo "waitingFor: ${waiting_for:-unknown}"
+      echo "tool: ${tool:-unknown}"
+      echo "program: ${program:-unknown}"
+      echo "needs${truncated}:"
+      printf '%s\n' "$needs"
+    } > "$cause_file"
+  ) 2>/dev/null; then
+    where="$cause_file"
   fi
 
   echo "${summary}; full text: ${where}"
@@ -300,8 +294,8 @@ watch_one() {
             # escalate — non-TERMINATED must mean "may still run"
             # (ADR-0020 slot accounting).
             # Read the cause first (#776): what the session waits for is
-            # gone once it is stopped. The worktree file and the log keep
-            # it even when the stop fails, and after cleanup deletes the
+            # gone once it is stopped. The IPC file and the log keep it
+            # even when the stop fails, and after cleanup deletes the
             # state file. From here on only the summary is used (#785).
             local blocked_cause
             blocked_cause=$(backend_worker_blocked_cause "$issue" 2>/dev/null) || true
