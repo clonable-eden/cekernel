@@ -26,8 +26,11 @@
 #      blocked sessions (permission-dialog stall) are surfaced as a
 #      distinct "blocked" result (ADR-0016). What the session was
 #      waiting for (waitingFor, pending tool call) is read before the
-#      session is stopped and kept in the result detail, the state
-#      record and the worker log (WORKER_BLOCKED_CAUSE) (#776)
+#      session is stopped (#776). The result detail and the state
+#      record end up in an issue comment, so they name the tool and the
+#      program only. The full command stays local: in
+#      <worktree>/.cekernel-blocked-cause and in the worker log
+#      (WORKER_BLOCKED_CAUSE), cut at BLOCKED_CAUSE_MAX_CHARS (#785)
 #
 # Chunk-based foreground model (#630):
 #   The Bash tool has a 600s hard timeout. watch.sh self-limits each
@@ -72,6 +75,8 @@ CHUNK_TIMEOUT="${CHUNK_OVERRIDE:-${CEKERNEL_WATCH_CHUNK_TIMEOUT:-540}}"
 STATE_POLL_INTERVAL="${CEKERNEL_STATE_POLL_INTERVAL:-5}"
 POLL_INTERVAL="${CEKERNEL_POLL_INTERVAL:-30}"
 QUERY_RETRY_MAX="${CEKERNEL_WATCH_QUERY_RETRY_MAX:-3}"
+BLOCKED_CAUSE_FILENAME=".cekernel-blocked-cause"
+BLOCKED_CAUSE_MAX_CHARS=4096
 
 # ── Helper: build result JSON from state file ──
 # ADR-0020 Phase 1a: state detail carries "result:detail" (detail may contain
@@ -90,6 +95,89 @@ log_event() {
   if [[ -d "${CEKERNEL_IPC_DIR}/logs" ]]; then
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ${event} ${detail}" >> "$log_file"
   fi
+}
+
+# ── Helper: keep the cause of a blocked session, echo what may be published ──
+# blocked_cause_record <issue> <cause-json>
+# <cause-json> is the backend_worker_blocked_cause report (may be empty).
+# Its `needs` field is the text of a command that was never approved and
+# can hold secrets: it is written to the worktree and the worker log
+# only. stdout is the one-line summary for the result detail and the
+# state record: waitingFor, tool, program, and where the full text is.
+blocked_cause_record() {
+  local issue="$1" cause_json="$2"
+  local waiting_for="" tool="" program="" needs=""
+  if [[ -n "$cause_json" ]]; then
+    waiting_for=$(jq -r '.waitingFor // ""' <<<"$cause_json" 2>/dev/null) || waiting_for=""
+    tool=$(jq -r '.tool // ""' <<<"$cause_json" 2>/dev/null) || tool=""
+    program=$(jq -r '.program // ""' <<<"$cause_json" 2>/dev/null) || program=""
+    needs=$(jq -r '.needs // ""' <<<"$cause_json" 2>/dev/null) || needs=""
+  fi
+  waiting_for="${waiting_for//$'\n'/ }"
+  waiting_for="${waiting_for:0:80}"
+  tool="${tool:0:64}"
+  program="${program:0:64}"
+
+  if [[ -z "$waiting_for" && -z "$needs" ]]; then
+    log_event "$issue" "WORKER_BLOCKED_CAUSE" "issue=#${issue} cause not available"
+    echo "cause not available"
+    return 0
+  fi
+
+  local summary=""
+  if [[ -n "$waiting_for" ]]; then
+    summary="waitingFor: ${waiting_for}"
+  fi
+  if [[ -z "$needs" ]]; then
+    log_event "$issue" "WORKER_BLOCKED_CAUSE" "issue=#${issue} ${summary}"
+    echo "$summary"
+    return 0
+  fi
+  summary="${summary:+${summary}; }tool: ${tool:-unknown}"
+  if [[ -n "$program" ]]; then
+    summary="${summary}; program: ${program}"
+  fi
+
+  local truncated=""
+  if [[ ${#needs} -gt $BLOCKED_CAUSE_MAX_CHARS ]]; then
+    truncated=" (truncated: first ${BLOCKED_CAUSE_MAX_CHARS} of ${#needs} characters)"
+    needs="${needs:0:$BLOCKED_CAUSE_MAX_CHARS}"
+  fi
+
+  local where="not kept (no worktree, no worker log)"
+  local needs_line="${needs//$'\r'/}"
+  needs_line="${needs_line//$'\n'/\\n}"
+  needs_line="${needs_line//$'\t'/ }"
+  log_event "$issue" "WORKER_BLOCKED_CAUSE" \
+    "issue=#${issue} ${waiting_for:+waitingFor: ${waiting_for}; }needs: ${needs_line}${truncated}"
+  if [[ -d "${CEKERNEL_IPC_DIR}/logs" ]]; then
+    where="${CEKERNEL_IPC_DIR}/logs/worker-${issue}.log (WORKER_BLOCKED_CAUSE)"
+  fi
+
+  local worktree
+  worktree=$(git worktree list --porcelain 2>/dev/null \
+    | sed -n 's/^worktree //p' \
+    | grep "/issue/${issue}-" \
+    | head -1) || true
+  if [[ -n "$worktree" && -d "$worktree" ]]; then
+    local cause_file="${worktree}/${BLOCKED_CAUSE_FILENAME}"
+    if (
+      umask 077
+      {
+        echo "issue: #${issue}"
+        echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "waitingFor: ${waiting_for:-unknown}"
+        echo "tool: ${tool:-unknown}"
+        echo "program: ${program:-unknown}"
+        echo "needs${truncated}:"
+        printf '%s\n' "$needs"
+      } > "$cause_file"
+    ) 2>/dev/null; then
+      where="$cause_file"
+    fi
+  fi
+
+  echo "${summary}; full text: ${where}"
 }
 
 # ── Helper: is the watch.sh process that forked this watcher still live? ──
@@ -212,12 +300,12 @@ watch_one() {
             # escalate — non-TERMINATED must mean "may still run"
             # (ADR-0020 slot accounting).
             # Read the cause first (#776): what the session waits for is
-            # gone once it is stopped. The log keeps it even when the
-            # stop fails, and after cleanup deletes the state file.
+            # gone once it is stopped. The worktree file and the log keep
+            # it even when the stop fails, and after cleanup deletes the
+            # state file. From here on only the summary is used (#785).
             local blocked_cause
             blocked_cause=$(backend_worker_blocked_cause "$issue" 2>/dev/null) || true
-            [[ -n "$blocked_cause" ]] || blocked_cause="cause not available"
-            log_event "$issue" "WORKER_BLOCKED_CAUSE" "issue=#${issue} ${blocked_cause}"
+            blocked_cause=$(blocked_cause_record "$issue" "$blocked_cause")
             local stop_result
             stop_result=$(backend_stop_confirm "$issue" worker)
             parent_alive || exit 0

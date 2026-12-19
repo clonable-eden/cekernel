@@ -112,8 +112,8 @@ These hold for every slice unless a slice says otherwise.
 | `Spawn` | `spawn.sh` L72-93 (slot count), L173 NEW, L341 READY, folded into one step |
 | `WorkerIntend` + `WorkerCommit` | `phase-transition.sh` → `worker_state_write` (tmp + `mv`), and `notify-complete.sh` L29 |
 | `WorkerBlock` / `WorkerUnblock` | permission dialog / `claude attach` approval |
-| `Watch` | `watch.sh` L165-173 (state poll), L191-304 (verdict) |
-| `Reread` + `WriteTerminated` | `watch.sh` L235-245 (blocked), L289-298 (crashed) |
+| `Watch` | `watch.sh` L253-261 (state poll), L279-392 (verdict) |
+| `Reread` + `WriteTerminated` | `watch.sh` L323-333 (blocked), L377-386 (crashed) |
 | `Timeout` | `watch.sh` timeout → `orchestrator.md` TERM → grace → `health-check.sh` → `--force` |
 | `Kill` / `Reap` | `cleanup-worktree.sh` L44-47 / L65-98 |
 | `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |

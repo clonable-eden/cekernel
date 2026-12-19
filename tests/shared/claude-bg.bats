@@ -439,16 +439,23 @@ enqueue_pair() {
   assert_eq "final state" "done" "$output"
 }
 
-# ── claude_bg_blocked_cause: what a blocked session is waiting for (#776) ──
+# ── claude_bg_blocked_cause: what a blocked session is waiting for (#776, #785) ──
 # `needs` lives in the job state file and only while the session is
 # blocked, so the cause must be read before the session is stopped.
+# The report is one JSON line with the fields split out, so that the
+# consumer can decide which of them to publish (#785).
 
-@test "blocked_cause: reports waitingFor and the pending tool call" {
+@test "blocked_cause: reports waitingFor, tool, program and the full text" {
   enqueue_pair waiting blocked "permission prompt"
-  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy --token=s3cr3t"
   run claude_bg_blocked_cause "$FULL_UUID"
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+  assert_eq "one line" "1" "${#lines[@]}"
+  assert_eq "waitingFor" "permission prompt" "$(echo "$output" | jq -r '.waitingFor')"
+  assert_eq "tool" "Bash" "$(echo "$output" | jq -r '.tool')"
+  assert_eq "program" "make" "$(echo "$output" | jq -r '.program')"
+  assert_eq "full text" "approve Bash: make deploy --token=s3cr3t" \
+    "$(echo "$output" | jq -r '.needs')"
 }
 
 @test "blocked_cause: resolves the job state from a short-ID token" {
@@ -456,20 +463,69 @@ enqueue_pair() {
   mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
   run claude_bg_blocked_cause "aaaa1111"
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+  assert_eq "program" "make" "$(echo "$output" | jq -r '.program')"
 }
 
-@test "blocked_cause: a multi-line command stays on one line" {
+@test "blocked_cause: a multi-line command stays on one line and keeps its text" {
   enqueue_pair waiting blocked "permission prompt"
-  mock_claude_job_needs "$FULL_UUID" "approve Bash: python3 - <<'EOF'
+  local needs="approve Bash: python3 - <<'EOF'
 print(\"x\")
 EOF"
+  mock_claude_job_needs "$FULL_UUID" "$needs"
   run claude_bg_blocked_cause "$FULL_UUID"
   assert_eq "exit status" "0" "$status"
   assert_eq "one line" "1" "${#lines[@]}"
-  assert_eq "cause" \
-    "waitingFor: permission prompt; needs: approve Bash: python3 - <<'EOF'\\nprint(\"x\")\\nEOF" \
-    "$output"
+  assert_eq "program" "python3" "$(echo "$output" | jq -r '.program')"
+  assert_eq "full text" "$needs" "$(echo "$output" | jq -r '.needs')"
+}
+
+@test "blocked_cause: the program is the basename of a path" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: /usr/local/bin/deploy.sh --prod"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "program" "deploy.sh" "$(echo "$output" | jq -r '.program')"
+}
+
+@test "blocked_cause: a command with no arguments still names its program" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "program" "make" "$(echo "$output" | jq -r '.program')"
+}
+
+@test "blocked_cause: a leading env assignment is not reported as the program" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: API_TOKEN=s3cr3t curl https://example.com"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "tool" "Bash" "$(echo "$output" | jq -r '.tool')"
+  assert_eq "no program" "false" "$(echo "$output" | jq -r 'has("program")')"
+}
+
+@test "blocked_cause: an overlong first word is not reported as the program" {
+  enqueue_pair waiting blocked "permission prompt"
+  local word
+  word=$(printf 'a%.0s' $(seq 1 65))
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: ${word} x"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "no program" "false" "$(echo "$output" | jq -r 'has("program")')"
+}
+
+@test "blocked_cause: a tool other than Bash reports the tool only" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Write: /etc/secret.conf"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "tool" "Write" "$(echo "$output" | jq -r '.tool')"
+  assert_eq "no program" "false" "$(echo "$output" | jq -r 'has("program")')"
+}
+
+@test "blocked_cause: an input in an unknown shape reports neither tool nor program" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "something else s3cr3t"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "no tool" "false" "$(echo "$output" | jq -r 'has("tool")')"
+  assert_eq "no program" "false" "$(echo "$output" | jq -r 'has("program")')"
+  assert_eq "full text" "something else s3cr3t" "$(echo "$output" | jq -r '.needs')"
 }
 
 @test "blocked_cause: reports waitingFor alone when there is no job state file" {
@@ -477,7 +533,7 @@ EOF"
   export CLAUDE_CONFIG_DIR="${BATS_TEST_TMPDIR}/no-such-config"
   run claude_bg_blocked_cause "$FULL_UUID"
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "waitingFor: permission prompt" "$output"
+  assert_eq "report" '{"waitingFor":"permission prompt"}' "$output"
 }
 
 @test "blocked_cause: reports needs alone when the agents query fails" {
@@ -485,7 +541,8 @@ EOF"
   mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
   run claude_bg_blocked_cause "$FULL_UUID"
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "needs: approve Bash: make deploy" "$output"
+  assert_eq "no waitingFor" "false" "$(echo "$output" | jq -r 'has("waitingFor")')"
+  assert_eq "full text" "approve Bash: make deploy" "$(echo "$output" | jq -r '.needs')"
 }
 
 @test "blocked_cause: an unreadable job state file does not hide waitingFor" {
@@ -494,7 +551,7 @@ EOF"
   echo "not-json" > "${CLAUDE_CONFIG_DIR}/jobs/aaaa1111/state.json"
   run claude_bg_blocked_cause "$FULL_UUID"
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "waitingFor: permission prompt" "$output"
+  assert_eq "report" '{"waitingFor":"permission prompt"}' "$output"
 }
 
 @test "blocked_cause: exits 1 with no output when nothing is known" {

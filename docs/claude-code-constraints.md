@@ -531,8 +531,15 @@ do not auto-approve):
   `children`, `tokens`, `cliVersion`, …). `claude_bg_blocked_cause` in
   `claude-bg.sh` is its only reader and treats it as optional evidence:
   no verdict depends on it, and an absent or unreadable file only removes
-  the `needs` part from the recorded cause. Whether a multi-line command
-  is stored in full or truncated was not probed.
+  the `tool` / `program` / `needs` fields from the reported cause. Whether
+  a multi-line command is stored in full or truncated was not probed.
+- **`needs` is unpublished command text.** It is whatever the session
+  asked to run, so it can hold tokens and other secrets (#785).
+  `claude_bg_blocked_cause` splits it into fields — `tool` (the
+  `<Tool>` of `approve <Tool>: <input>`), `program` (Bash only: the
+  basename of the first word, when that word is a plain program name or
+  path) and `needs` (the full text) — so that a consumer can publish the
+  first two without the third.
 
 **Implications for cekernel**:
 - ADR-0016 delegates spawn/supervision to `--bg`; session IDs are captured
@@ -548,8 +555,11 @@ do not auto-approve):
   (STALENESS COUPLING: update the mock and claude-bg.sh in the same PR
   as this section)
 - `watch.sh` reads the cause of a blocked session before it stops the
-  session, and keeps it in the result `detail`, the state record and the
-  worker log (`WORKER_BLOCKED_CAUSE`) (#776)
+  session (#776) and decides what is published (#785): the result
+  `detail` and the state record — which end up in an issue comment —
+  carry `waitingFor`, the tool and the program name only; the full
+  command goes to `<worktree>/.cekernel-blocked-cause` and the worker
+  log (`WORKER_BLOCKED_CAUSE`), cut at 4096 characters
 
 ### Subagent Information Propagation
 

@@ -321,7 +321,8 @@ assert_spawn_err_seen_by_claude() {
   mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
   run backend_worker_blocked_cause 500
   assert_eq "exit status" "0" "$status"
-  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+  assert_eq "waitingFor" "permission prompt" "$(echo "$output" | jq -r '.waitingFor')"
+  assert_eq "full text" "approve Bash: make deploy" "$(echo "$output" | jq -r '.needs')"
 }
 
 @test "backend_worker_blocked_cause fails with no output for a non-existent handle" {
