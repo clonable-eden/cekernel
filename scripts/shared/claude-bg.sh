@@ -57,9 +57,9 @@
 # "permission prompt"`). WHAT it waits for is in the daemon's job state
 # file, `<config-dir>/jobs/<short-id>/state.json`, field `needs` (e.g.
 # `approve Bash: <command>`). The field holds a value only while the
-# session is blocked: `claude stop` resets it to null. The file is not a
-# documented interface, so it is read here only, and only as optional
-# evidence — no verdict depends on it.
+# session is blocked: `claude stop` resets it to null. `claude --help`
+# does not describe the file, so it is read here only, and only as
+# optional evidence — no verdict depends on it.
 #
 # ── Report contract (ADR-0018) ──
 # Verdict functions echo a token and exit with a matching code. The three
