@@ -691,6 +691,8 @@ full_text_path() {
   assert_match "the file keeps the full command" \
     "approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${WORKTREE}/.cekernel-blocked-cause")"
+  assert_eq "the file is readable by its owner only" "-rw-------" \
+    "$(ls -l "${WORKTREE}/.cekernel-blocked-cause" | cut -c1-10)"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-724.log")"
