@@ -661,6 +661,12 @@ full_text_path() {
   echo "$1" | sed -n 's/.*full text: \(.*\.blocked-cause\).*/\1/p'
 }
 
+# The session's IPC directory as a result detail names it: the variable
+# name is not expanded, so that no path of this machine is published (#802)
+published_ipc_dir() {
+  echo "\${CEKERNEL_VAR_DIR}/ipc/${CEKERNEL_SESSION_ID}"
+}
+
 # The files git sees as new or changed in WORKTREE
 worktree_changes() {
   git -C "$WORKTREE" status --porcelain --untracked-files=all --ignored
@@ -692,7 +698,8 @@ worktree_changes() {
 
   run --separate-stderr bash "$WATCH_SCRIPT" 724
   local file="${CEKERNEL_IPC_DIR}/worker-724.blocked-cause"
-  assert_eq "the detail points at the file in the IPC directory" "$file" \
+  assert_eq "the detail points at the file in the IPC directory" \
+    "$(published_ipc_dir)/worker-724.blocked-cause" \
     "$(full_text_path "$(echo "$output" | jq -r '.detail')")"
   assert_match "the file keeps the full command" \
     "approve Bash: make deploy --token=s3cr3t" "$(cat "$file")"
@@ -792,7 +799,7 @@ EOF"
   assert_match "the error detail names the program" "program: make" "$detail"
   assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
   assert_eq "the detail points at the file in the IPC directory" \
-    "${CEKERNEL_IPC_DIR}/worker-722.blocked-cause" "$(full_text_path "$detail")"
+    "$(published_ipc_dir)/worker-722.blocked-cause" "$(full_text_path "$detail")"
   assert_eq "the worktree has no new file, ignored or not" "" "$(worktree_changes)"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
@@ -808,7 +815,7 @@ EOF"
   detail=$(echo "$output" | jq -r '.detail')
   assert_match "detail names the program" "program: make" "$detail"
   assert_eq "the detail points at the file in the IPC directory" \
-    "${CEKERNEL_IPC_DIR}/worker-729.blocked-cause" "$(full_text_path "$detail")"
+    "$(published_ipc_dir)/worker-729.blocked-cause" "$(full_text_path "$detail")"
   assert_match "the file keeps the full command" \
     "approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/worker-729.blocked-cause")"
@@ -816,6 +823,54 @@ EOF"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-729.log")"
+}
+
+@test "watch publishes no path of this machine for a blocked session" {
+  make_issue_worktree 730
+  blocked_session 730 "approve Bash: make deploy"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 730
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  local state_record
+  state_record=$(cat "${CEKERNEL_IPC_DIR}/worker-730.state")
+  assert_match "the state record names the session's file" \
+    "full text: [$]{CEKERNEL_VAR_DIR}/ipc/${CEKERNEL_SESSION_ID}/worker-730.blocked-cause" \
+    "$state_record"
+  [[ "$output" != *"${CEKERNEL_IPC_DIR}"* ]]
+  [[ "$output" != *"${HOME}"* ]]
+  [[ "$state_record" != *"${HOME}"* ]]
+}
+
+@test "watch publishes no path of this machine when a blocked session survives the stop" {
+  make_issue_worktree 731
+  worker_state_write 731 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-731.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 731
+  assert_eq "result is error (escalation)" "error" "$(echo "$output" | jq -r '.result')"
+  [[ "$output" != *"${CEKERNEL_IPC_DIR}"* ]]
+  [[ "$output" != *"${HOME}"* ]]
+}
+
+@test "watch names the worker log without a path of this machine when the file cannot be written" {
+  make_issue_worktree 732
+  blocked_session 732 "approve Bash: make deploy --token=s3cr3t"
+  mkdir "${CEKERNEL_IPC_DIR}/worker-732.blocked-cause"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 732
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_eq "the detail points at the worker log" \
+    "$(published_ipc_dir)/logs/worker-732.log (WORKER_BLOCKED_CAUSE))" \
+    "${detail##*full text: }"
+  [[ "$output" != *"${HOME}"* ]]
+  assert_match "the worker log keeps the full command" \
+    "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
+    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-732.log")"
 }
 
 @test "watch still reports blocked when the cause cannot be read" {
