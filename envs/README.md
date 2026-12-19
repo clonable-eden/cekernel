@@ -1,6 +1,8 @@
 # Environment Variable Catalog
 
-All `CEKERNEL_*` environment variables used by cekernel.
+`CEKERNEL_*` variables that are read from the environment or handed from one file
+to another (script, skill, or agent). Names that a single file assigns and reads
+itself are not catalogued in the tables — see [Not Catalogued](#not-catalogued).
 
 ## User-configurable Variables
 
@@ -9,7 +11,7 @@ These can be set via env profiles or explicit `export`.
 | Variable | Default | Valid Values | Used by | Purpose |
 |----------|---------|-------------|---------|---------|
 | `CEKERNEL_BACKEND` | `headless` | `wezterm`, `tmux`, `headless` | `backend-adapter.sh` | Select Worker process backend |
-| `CEKERNEL_MAX_ORCHESTRATORS` | `3` | Positive integer | `dispatch`, `orchestrate` | Maximum number of concurrently running orchestrators |
+| `CEKERNEL_MAX_ORCHESTRATORS` | `3` | Positive integer | `orchestrator-launch.md` (`/dispatch`, `/orchestrate`) | Maximum number of concurrently running orchestrators |
 | `CEKERNEL_MAX_ORCH_CHILDREN` | `5` | Positive integer | `spawn.sh` | Maximum concurrent workers per orchestrator (reviewer subagents are not counted) |
 | `CEKERNEL_WORKER_TIMEOUT` | `3600` | Positive integer (seconds) | `watch.sh` | Worker timeout before auto-termination |
 | `CEKERNEL_WATCH_CHUNK_TIMEOUT` | `540` | Positive integer (seconds) | `watch.sh` | Max seconds per `watch.sh` invocation (overridden per call by `watch.sh --chunk <seconds>`, ADR-0025) before returning a `watching` sentinel (exit 0). Must be shorter than the Bash tool's 600s hard limit to avoid SIGTERM. The Orchestrator re-calls `watch.sh` on a `watching` result; cumulative elapsed is computed from the Worker's `.spawned` timestamp (#630) |
@@ -17,17 +19,17 @@ These can be set via env profiles or explicit `export`.
 | `CEKERNEL_POLL_INTERVAL` | `30` | Positive integer (seconds) | `watch.sh` | Backend verdict poll interval (`claude agents --json` — spawns a process, heavier). Controls how often `watch.sh` checks backend liveness (ADR-0020 Phase 1: polling split) |
 | `CEKERNEL_WATCH_QUERY_RETRY_MAX` | `3` | Positive integer | `watch.sh` | Consecutive unverifiable liveness polls (`query-failed` / `unknown-value` verdicts, ADR-0018) tolerated before watch escalates an `error` result. The escalation detail warns the Worker may still be running — do not clean up on this result alone |
 | `CEKERNEL_CHECKPOINT_FILENAME` | `.cekernel-checkpoint.md` | Any filename | `checkpoint-file.sh` | Checkpoint file name in worktree |
-| `CEKERNEL_TASK_FILENAME` | `.cekernel-task.md` | Any filename | `task-file.sh` | Task file name in worktree |
+| `CEKERNEL_TASK_FILENAME` | `.cekernel-task.md` | Any filename | `task-file.sh`, `worker-stop-guard.sh` | Task file name in worktree |
 | `CEKERNEL_CI_CHUNK_TIMEOUT` | `540` | Positive integer (seconds) | `wait-ci.sh` | Max seconds per `wait-ci.sh` invocation before returning a `watching` sentinel (exit 0). Must be shorter than the Bash tool's 600s hard limit to avoid SIGTERM. The Worker re-calls `wait-ci.sh` on a `watching` result (#650) |
 | `CEKERNEL_CI_REGISTER_GRACE` | `120` | Non-negative integer (seconds), at most half of `CEKERNEL_CI_CHUNK_TIMEOUT` (else exit 1; the default drops to half a shorter chunk) | `wait-ci.sh` | Seconds to wait, within one invocation, for the first check to register after `gh pr create` ("no checks reported"). When none appears, `wait-ci.sh` returns `no-checks` instead of `failed` (#768) |
 | `CEKERNEL_CI_MAX_RETRIES` | `3` | Positive integer | `worker.md` (Phase 3) | Maximum CI retry attempts before Worker reports failure |
-| `CEKERNEL_AUTO_MERGE` | `false` | `true`, `false` | Orchestrator | `true`: Orchestrator auto-merges after Reviewer approval. `false`: desktop notification only, human merges manually |
+| `CEKERNEL_AUTO_MERGE` | `false` | `true`, `false` | `orchestrator.md` | `true`: Orchestrator auto-merges after Reviewer approval. `false`: desktop notification only, human merges manually |
 | `CEKERNEL_KEEP_WORKTREE` | `false` | `true`, `false` | `cleanup-worktree.sh` | `true`: preserve the worktree and local branch on cleanup (Worker is still killed, IPC still removed). `--force` always removes regardless. Useful with `CEKERNEL_AUTO_MERGE=false` for manual pre-merge verification |
-| `CEKERNEL_REVIEW_MAX_RETRIES` | `2` | Positive integer | Orchestrator | Max cycles of Reviewer reject → Worker re-implement. Escalates to human when exceeded |
+| `CEKERNEL_REVIEW_MAX_RETRIES` | `2` | Positive integer | `orchestrator.md` | Max cycles of Reviewer reject → Worker re-implement. Escalates to human when exceeded |
 | `CEKERNEL_GC_STALE_TIMEOUT` | `1800` | Positive integer (seconds) | `orchctl.sh` (`gc`) | Age threshold for reaping a NEW/READY worker state with no handle file. Younger states are preserved (the worker may still be starting up) |
 | `CEKERNEL_GC_STALE_BLOCKED_GRACE` | `600` | Positive integer (seconds) | `orchctl.sh` (`gc`) | Grace period in the stale-blocked orchestrator triple guard (ADR-0018 Amendment 1): gc reaps a `stale-blocked` (phantom blocked) orchestrator session only when all child workers are TERMINATED AND the session's IPC dir has been quiescent for at least this long. Any guard failing keeps the session; genuine `blocked` is never reaped |
 | `CEKERNEL_NOTIFY_MACOS_ACTION` | `none` | `none`, `open`, `pbcopy` | `desktop-notify-backend/macos.sh` | macOS notification URL action: `none` = notify only, `open` = open URL in browser, `pbcopy` = copy URL to clipboard |
-| `CEKERNEL_VAR_DIR` | `~/.local/var/cekernel` | Directory path | `registry.sh`, `wrapper.sh` | Runtime state directory (locks, logs, runners, registry) |
+| `CEKERNEL_VAR_DIR` | `~/.local/var/cekernel` | Directory path | `session-id.sh`, `issue-lock.sh`, `transcript-locator.sh`, `orchctl.sh`, scheduler scripts (`at.sh`, `cron.sh`, `registry.sh`, `wrapper.sh`, launchd backends) | Runtime state directory (IPC, locks, logs, runners, registry) |
 | `CEKERNEL_SCHEDULE_POLL_INTERVAL` | `15` | Positive integer (seconds) | `wrapper.sh` | Poll interval for the scheduled runner's `agents --json` supervision loop (ADR-0016 Phase 3). Captured at schedule time — exported env vars do not reach the cron/at runtime |
 | `CEKERNEL_SCHEDULE_POLL_TIMEOUT` | `3600` | Positive integer (seconds) | `wrapper.sh` | Poll window before a scheduled run is recorded as `error` with state `timeout` (ADR-0016 Phase 3). On timeout the background session is left running — only the registry outcome is affected. Raise for long `/dispatch` runs. Captured at schedule time |
 | `CEKERNEL_FALLBACK_MODEL` | (unset) | Claude model name (e.g. `claude-haiku-4-5-20251001`) | `bare-mode.sh` (all spawn paths), `spawn.sh` (`--fallback-model` flag) | Forwarded to `claude` as `--fallback-model <model>`: automatic fallback to a smaller model when the primary model is unavailable (e.g. quota exhaustion). Safety valve for unattended runs — `headless.env` sets a default; interactive profiles leave it unset (opt-in). Unset: no flag is added (existing behavior). `spawn.sh --fallback-model` overrides the env/profile value |
@@ -41,16 +43,42 @@ Auto-generated or derived. Not intended for user configuration.
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
 | `CEKERNEL_SESSION_ID` | Auto-generated (`{repo}-{hex8}`) | `session-id.sh` -> all scripts | Session namespace for IPC |
-| `CEKERNEL_IPC_DIR` | `~/.local/var/cekernel/ipc/${SESSION_ID}` | `session-id.sh` -> all scripts | IPC directory path |
-| `CEKERNEL_ACTIVE_BACKEND` | Derived from `CEKERNEL_BACKEND` | `backend-adapter.sh` (internal) | Resolved backend name |
+| `CEKERNEL_IPC_DIR` | `${CEKERNEL_VAR_DIR}/ipc/${CEKERNEL_SESSION_ID}` | `session-id.sh` -> all scripts | IPC directory path |
+| `CEKERNEL_ACTIVE_BACKEND` | Derived from `CEKERNEL_BACKEND` | `backend-adapter.sh` -> `spawn.sh` | Resolved backend name. Shell variable, not exported |
 | `CEKERNEL_TERM_GRACE_PERIOD` | `120` | `orchestrator.md` | Grace period (seconds) after TERM on timeout before checking whether the Worker stopped |
+| `CEKERNEL_NS` | Detected (`local` or `plugin`) | `namespace-detection.md` -> skills | Whether cekernel runs as a local checkout or as a plugin (ADR-0009). Set in the skill's session, not exported to scripts |
+| `CEKERNEL_SCRIPTS` | Resolved from the skill's location | `namespace-detection.md`, `orchestrator-launch.md` -> skills, `issue-lock.sh` | Absolute path of the `scripts/` directory. `issue-lock.sh` falls back to it when it cannot locate itself (sourced in zsh) |
+| `CEKERNEL_AGENT_ORCHESTRATOR` | `orchestrator` | `orchestrator-launch.md` -> `spawn-orchestrator.sh` | Orchestrator agent name passed to `claude --agent`. `cekernel:orchestrator` in plugin mode (ADR-0009) |
+| `CEKERNEL_AGENT_WORKER` | `worker` | `orchestrator-launch.md` -> `spawn.sh` | Worker agent name. `cekernel:worker` in plugin mode (ADR-0009) |
+| `CEKERNEL_AGENT_REVIEWER` | Set at launch (`reviewer`) | `orchestrator-launch.md` -> `orchestrator.md` | Reviewer subagent type. `cekernel:reviewer` in plugin mode (ADR-0009) |
+| `CEKERNEL_BARE_FLAGS` | Built by `bare_mode_prepare` | `bare-mode.sh` -> `bg-session.sh`, `spawn-orchestrator.sh` | Shell array (not exported) of the flags every `claude --bg` spawn receives (`--bare`, `--plugin-dir`, `--settings`, `--fallback-model`) |
+| `CEKERNEL_IPC_BASE` | `${CEKERNEL_VAR_DIR}/ipc` | `orchctl.sh` | Directory that holds the per-session IPC directories `orchctl.sh` scans. `session-id.sh` does not read it |
+| `CEKERNEL_LAUNCHD_DIR` | `~/Library/LaunchAgents` | `cron-backends/launchd.sh`, `at-backends/launchd.sh` | Directory the launchd backends write plist files to. The test suite points it at a temporary directory |
 | `CEKERNEL_MIN_RUNTIME` | `300` | — | **Deprecated** (ADR-0023): read by nothing since automatic preemption was retired; removal is left to the next major version |
 
 ## Meta Variable
 
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
-| `CEKERNEL_ENV` | `default` | `load-env.sh` | Select which env profile to load |
+| `CEKERNEL_ENV` | `default` | `load-env.sh` | Select which env profile to load. `spawn.sh` and `spawn-orchestrator.sh` hand it to the sessions they spawn |
+
+## Not Catalogued
+
+A name that one file assigns and reads itself is an implementation detail of that
+file. Renaming it affects nothing else, so the tables above leave these out:
+
+| Name | File |
+|------|------|
+| `CEKERNEL_AGENT_PROBE` | `skills/probe/SKILL.md` |
+| `CEKERNEL_ORCHESTRATOR_SCRIPTS`, `CEKERNEL_PROCESS_SCRIPTS`, `CEKERNEL_SHARED_SCRIPTS` | `spawn-orchestrator.sh` |
+| `CEKERNEL_WORKER_SCRIPTS`, `CEKERNEL_SHARED_SCRIPTS` | `spawn.sh` |
+| `CEKERNEL_DIR` | The runner that `wrapper.sh` generates |
+| `CEKERNEL_REGISTRY`, `CEKERNEL_REGISTRY_LOCK` | `registry.sh` |
+| `_CEKERNEL_VALID_STATES` | `worker-state.sh` |
+| `_CEKERNEL_REVIEWER_VALID_STATES`, `_CEKERNEL_REVIEWER_VALID_VERDICTS` | `reviewer-state.sh` |
+| `_CEKERNEL_PLUGIN_ENVS_DIR`, `_CEKERNEL_PROJECT_ENVS_DIR`, `_CEKERNEL_USER_ENVS_DIR` | `load-env.sh` (the test suite sets them to redirect the profile directories) |
+
+Names with a leading underscore (`_CEKERNEL_*`) are private to their file and are not part of the configuration surface.
 
 ## Profiles
 
