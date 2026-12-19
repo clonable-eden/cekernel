@@ -71,7 +71,7 @@ $CEKERNEL_VAR_DIR/ipc/{CEKERNEL_SESSION_ID}/
 └── ...
 ```
 
-`transcript_locate_orchestrator_by_issue` scans these files to reverse-lookup which session handled a given issue.
+`transcript_locate_orchestrator_by_issue` scans these files to reverse-lookup which session handled a given issue. `orchctl gc` removes them together with the session's IPC directory; the locator then falls back to the Orchestrator's launch prompt (#778).
 
 ### Transcript Locator (`transcript-locator.sh`)
 
@@ -81,7 +81,7 @@ Locates `.jsonl` transcript files by issue number or session ID.
 |----------|-------|-----------------|
 | `transcript_locate_worker` | issue number | Glob `~/.claude/projects/*-issue-{N}-*/*.jsonl` |
 | `transcript_locate_orchestrator` | session UUID | Glob `~/.claude/projects/*/{uuid}/subagents/*.jsonl` |
-| `transcript_locate_orchestrator_by_issue` | issue number | Scan `${CEKERNEL_VAR_DIR}/ipc/*/{worker,reviewer}-{N}.spawned` for session reverse lookup |
+| `transcript_locate_orchestrator_by_issue` | issue number | Scan `${CEKERNEL_VAR_DIR}/ipc/*/{worker,reviewer}-{N}.spawned` for session reverse lookup; when that finds nothing (e.g. after `orchctl gc`), scan the repository's project dir for a transcript whose `agentSetting` is the orchestrator and whose `Process the following issues:` prompt line lists `#N` |
 
 > **Note**: Transcript paths depend on Claude Code's internal storage layout. All path resolution is centralized in these two scripts to localize the impact of upstream changes.
 
