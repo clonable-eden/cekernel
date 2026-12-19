@@ -24,7 +24,8 @@
 (*  cleanup-worktree.sh kill (may fail: `|| true`) -> remove worktree      *)
 (*                      unless kept -> delete state -- two steps (F)       *)
 (*                                                                         *)
-(* Candidate fixes for #703 (constant Fixes):                              *)
+(* Fixes for #703 (constant Fixes). "b" and "c" are implemented            *)
+(* (ADR-0020 Amendment 1); "a" is not:                                     *)
 (*  "a"  worker_state_write refuses when the state file is TERMINATED or  *)
 (*       missing (check-then-write, not atomic)                           *)
 (*  "b"  watch.sh stops the blocked session before recording TERMINATED   *)
@@ -202,7 +203,9 @@ BlockStop ==
          /\ AfterStop(newWs, "blockReread")
     /\ UNCHANGED <<sf, wpend, wdone, wt, cleaned>>
 
-\* watch.sh L218-226 / L168-176: re-read, then write if not TERMINATED.
+\* watch.sh watch_one, the `blocked)` branch and the `worker_dead` block:
+\* worker_state_read, then worker_state_write ... TERMINATED if the state
+\* is not TERMINATED yet.
 Reread(from, to) ==
     /\ opc = from
     /\ IF sf[target].st = "TERMINATED"
@@ -216,7 +219,8 @@ WriteTerminated(from, res) ==
     /\ OGoto("kill", target)
     /\ UNCHANGED <<ws, wpend, wdone, wt, cleaned, escalated>>
 
-\* cleanup-worktree.sh L44-47: backend_kill_worker ... || true
+\* cleanup-worktree.sh: the backend_stop_confirm loop over the handle
+\* files, then backend_kill_worker ... || true
 Kill(from, to) ==
     /\ opc = from
     /\ \E newWs \in StopOutcomes(target) :
@@ -224,7 +228,8 @@ Kill(from, to) ==
          /\ AfterStop(newWs, to)
     /\ UNCHANGED <<sf, wpend, wdone, wt, cleaned>>
 
-\* cleanup-worktree.sh L65-98: remove worktree (unless kept), delete state.
+\* cleanup-worktree.sh: git worktree remove --force (unless kept), then
+\* rm -f of worker-${ISSUE_NUMBER}.state.
 Reap(from, force) ==
     /\ opc = from
     /\ wt' = [wt EXCEPT ![target] = IF KeepWorktree /\ ~force THEN @ ELSE FALSE]

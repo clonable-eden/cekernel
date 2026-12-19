@@ -48,17 +48,17 @@ spec/tla/check.sh --jar /path/to/tla2tools.jar
 
 | Module | Config | Models | Expected result | Distinct states |
 |---|---|---|---|---|
-| `IssueLock` | `IssueLock.cfg` | current lock, no lock at start | **violation** (`MutualExclusion`, #701 ③) | 56 |
-| `IssueLock` | `IssueLockStale.cfg` | current lock, stale lock at start | **violation** (`MutualExclusion`, #701 ①④) | 238 |
-| `IssueLockFixed` | `IssueLockFixed.cfg` | symlink lock (#701 candidate) | holds | 27 |
+| `IssueLock` | `IssueLock.cfg` | pre-fix directory lock (before the #701 fix, `5235f6f`), no lock at start | **violation** (`MutualExclusion`, #701 ③) | 56 |
+| `IssueLock` | `IssueLockStale.cfg` | pre-fix directory lock, stale lock at start | **violation** (`MutualExclusion`, #701 ①④) | 238 |
+| `IssueLockFixed` | `IssueLockFixed.cfg` | symlink lock (the #701 fix; the current lock) | holds | 27 |
 | `IssueLockFixed` | `IssueLockFixedStale.cfg` | same, stale lock at start | holds | 118 |
 | `IssueLockFixed` | `IssueLockFixedStale{NoGuard,NoRecheck}{MutualExclusion,LockNamesOwner}.cfg` (4 configs) | same as `IssueLockFixedStale`, with the reap guard or the re-read disabled (`Mutation`), one property each | **violation** of the checked property | 117–156 |
-| `WorkerLifecycle` | `WorkerLifecycle.cfg` | current, headless, worktree removed | **violation** (`NoResurrection`) | 194 |
-| `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | current, dialog approvable, `KEEP_WORKTREE=true` | **violation** (`NoResurrection`, #703) | 205 |
+| `WorkerLifecycle` | `WorkerLifecycle.cfg` | pre-fix (before the #703 fix, `Fixes = {}`), headless, worktree removed | **violation** (`NoResurrection`) | 194 |
+| `WorkerLifecycle` | `WorkerLifecycleAttach.cfg` | pre-fix, dialog approvable, `KEEP_WORKTREE=true` | **violation** (`NoResurrection`, #703) | 205 |
 | `WorkerLifecycle` | `WorkerLifecycleAttachWithinLimit.cfg` | same as `WorkerLifecycleAttach`, `WithinLimit` only | **violation** (`WithinLimit`, #703 slot overflow) | 366 |
 | `WorkerLifecycle` | `WorkerLifecycleAttachTerminatedIsFinal.cfg` | same, `TerminatedIsFinal` only | **violation** (`TerminatedIsFinal`, #703) | 873 |
 | `WorkerLifecycle` | `WorkerLifecycleAttachResultPreserved.cfg` | same, `ResultPreserved` only | **violation** (`ResultPreserved`, #703) | 880 |
-| `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 candidate fix (b)+(c) | holds | 4,683 |
+| `WorkerLifecycle` | `WorkerLifecycleFixed.cfg` | #703 fix (b)+(c), as implemented | holds | 4,683 |
 | `Yield` | `Yield.cfg` | human suspend, queue-first backfill, termination (ADR-0023) | holds | 264 |
 | `Yield` | `YieldNoSlotGuard.cfg` | same, with the `spawn.sh` slot guard disabled (`Mutation`), `WithinLimit` only | **violation** (`WithinLimit`) | 5 |
 | `Yield` | `YieldNoHandover.cfg` | same, `--resume` does not acquire the lock (the #700 bug), `SuspendedEventuallyResumes` only | **violation** (`SuspendedEventuallyResumes`) | 241 |
@@ -140,7 +140,9 @@ the current one.
 | `Reread` + `WriteTerminated` | `watch.sh` `watch_one`. Blocked: in the `blocked)` branch, `worker_state_read`, then `worker_state_write … TERMINATED "blocked:…"`. Crashed: in the `worker_dead` block, `worker_state_read`, then `worker_state_write … TERMINATED "crashed:…"` |
 | `Timeout` | `watch.sh` timeout → `orchestrator.md` TERM → grace → `health-check.sh` → `--force` |
 | `Kill` / `Reap` | `cleanup-worktree.sh`. Kill: the `backend_stop_confirm` loop over the handle files, then `backend_kill_worker … \|\| true`. Reap: `git worktree remove --force` (skipped when `KEEP_WORKTREE` is `true`), then `rm -f` of `worker-${ISSUE_NUMBER}.state` |
-| `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |
+| `Fixes` "a" | Not implemented: `worker_state_write` has no guard against a `TERMINATED` or missing state file. TLC showed that (a) is not needed on top of (b)+(c) |
+| `Fixes` "b" (`BlockStop`) | Implemented (#703, ADR-0020 Amendment 1). `watch.sh` `watch_one`, the `blocked)` branch: `backend_stop_confirm "$issue" worker` runs before the `worker_state_read` and the `worker_state_write … TERMINATED "blocked:…"` |
+| `Fixes` "c" (`AfterStop`) | Implemented (#703, ADR-0020 Amendment 1). `watch.sh` `watch_one`, the `blocked)` branch: a `backend_stop_confirm` result other than `stopped` writes no state and returns `error`. `cleanup-worktree.sh`: the `survived)` branch of `case "$_stop_result"` exits 1 before anything is removed. The `unverified)` branch warns and proceeds, which the model does not cover |
 
 ### Slice 3: human suspend (`Yield.tla`)
 
@@ -204,11 +206,15 @@ Hypotheses A–J came from reading the code before modeling. #701 paths ②–�
 
 ### Candidate fixes checked with TLC
 
+These were candidates when the PoC ran. The #700, #701, and #703 rows are
+now implemented. The #704 row was implemented and then retired with
+preemption (ADR-0023).
+
 | Issue | Candidate | Result |
 |---|---|---|
 | #700 | `--resume` acquires the lock if it is absent | `SuspendedEventuallyResumes` holds |
 | #701 | Symlink lock + per-holder reap guard + re-read | `MutualExclusion` and `LockNamesOwner` hold (2 and 3 acquirers, with and without a stale lock). Removing the re-read or the guard brings back a violation |
-| #703 | (b) stop before recording `TERMINATED:blocked` + (c) escalate when `claude stop` fails | All four properties hold. (a), (b), and (c) alone each fail. (a) fails on its own check-then-write race |
+| #703 | (b) stop before recording `TERMINATED:blocked` + (c) escalate when `claude stop` fails. Both are implemented (ADR-0020 Amendment 1). (a), a guard in `worker_state_write`, is not | All four properties hold. (a), (b), and (c) alone each fail. (a) fails on its own check-then-write race |
 | #704 | (c)+(d): a victim still alive after the SUSPEND grace is stopped with its worktree kept and added to the Suspended list (no TERM, no `--force`); `cancelled` by TERM escalates (that branch is unreachable in the model, which sends no TERM under the fix) | All four properties hold, including a Worker passing a phase boundary between the re-check and the stop. Without the #700 fix, `SuspendedEventuallyResumes` fails |
 
 ## Method notes
