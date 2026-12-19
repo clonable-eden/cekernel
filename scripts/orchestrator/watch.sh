@@ -31,7 +31,9 @@
 #      program only. The full command stays local: in
 #      ${CEKERNEL_IPC_DIR}/worker-<issue>.blocked-cause and in the
 #      worker log (WORKER_BLOCKED_CAUSE), cut at BLOCKED_CAUSE_MAX_CHARS
-#      (#785). It is never written to the worktree (#792)
+#      (#785). It is never written to the worktree (#792). The detail
+#      names that file as ${CEKERNEL_VAR_DIR}/ipc/<session>/..., with
+#      the variable name unexpanded: no path of this machine (#802)
 #
 # Chunk-based foreground model (#630):
 #   The Bash tool has a 600s hard timeout. watch.sh self-limits each
@@ -103,7 +105,8 @@ log_event() {
 # Its `needs` field is the text of a command that was never approved and
 # can hold secrets: it is written to the IPC directory and the worker
 # log only. stdout is the one-line summary for the result detail and the
-# state record: waitingFor, tool, program, and where the full text is.
+# state record: waitingFor, tool, program, and where the full text is —
+# under a literal ${CEKERNEL_VAR_DIR}, never an absolute path (#802).
 blocked_cause_record() {
   local issue="$1" cause_json="$2"
   local waiting_for="" tool="" program="" needs=""
@@ -150,8 +153,9 @@ blocked_cause_record() {
   needs_line="${needs_line//$'\t'/ }"
   log_event "$issue" "WORKER_BLOCKED_CAUSE" \
     "issue=#${issue} ${waiting_for:+waitingFor: ${waiting_for}; }needs: ${needs_line}${truncated}"
+  local published_dir='${CEKERNEL_VAR_DIR}/ipc/'"${CEKERNEL_SESSION_ID}"
   if [[ -d "${CEKERNEL_IPC_DIR}/logs" ]]; then
-    where="${CEKERNEL_IPC_DIR}/logs/worker-${issue}.log (WORKER_BLOCKED_CAUSE)"
+    where="${published_dir}/logs/worker-${issue}.log (WORKER_BLOCKED_CAUSE)"
   fi
 
   local cause_file="${CEKERNEL_IPC_DIR}/worker-${issue}.blocked-cause"
@@ -168,7 +172,7 @@ blocked_cause_record() {
       printf '%s\n' "$needs"
     } > "$cause_file"
   ) 2>/dev/null; then
-    where="$cause_file"
+    where="${published_dir}/worker-${issue}.blocked-cause"
   fi
 
   echo "${summary}; full text: ${where}"
