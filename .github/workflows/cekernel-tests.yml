@@ -41,8 +41,12 @@ jobs:
         run: |
           git clone --depth 1 --branch v1.14.0 https://github.com/bats-core/bats-core.git "${RUNNER_TEMP}/bats-core"
           echo "${RUNNER_TEMP}/bats-core/bin" >> "$GITHUB_PATH"
+      - name: Install GNU parallel (required by bats --jobs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends parallel
       - name: Run cekernel tests (bats)
-        run: bats --recursive tests/
+        run: bats --jobs "$(nproc)" --no-parallelize-within-files --recursive tests/
       - name: Check ADR numbers are unique (ADR-0024)
         # Run even when bats failed, so a duplicate is named in the log.
         if: always()
