@@ -261,10 +261,26 @@ changes even when behavior is preserved.
 ### Test Harness (bats-core)
 
 The test suite uses [bats-core](https://bats-core.readthedocs.io/) exclusively.
-CI runs `bats --recursive tests/`.
+CI runs `bats --jobs "$(nproc)" --no-parallelize-within-files --recursive tests/`.
 
-Local setup: `brew install bats-core` (macOS). CI pins bats-core `v1.14.0`
+Local setup: `brew install bats-core parallel` (macOS). CI pins bats-core `v1.14.0`
 via git checkout in `cekernel-tests.yml`.
+
+`bats --jobs N` runs test files in parallel and requires
+[GNU parallel](https://www.gnu.org/software/parallel/); without it bats exits
+with an error. `--no-parallelize-within-files` keeps the tests inside one file
+in order. To run the full suite locally the way CI does:
+
+```bash
+bats --jobs "$(sysctl -n hw.ncpu)" --no-parallelize-within-files --recursive tests/   # macOS
+bats --jobs "$(nproc)" --no-parallelize-within-files --recursive tests/               # Linux
+```
+
+A single file needs neither flag: `bats tests/shared/session-id.bats`.
+
+Because files run concurrently, a test must not share state with another file:
+no fixed paths under `/tmp`, and `CEKERNEL_VAR_DIR` and other state directories
+go under `BATS_TEST_TMPDIR` (see [Test Isolation](#test-isolation)).
 
 Tests are written as `.bats` files. Naming: one `.bats` file per
 script under test, named after the script (e.g. `tests/shared/session-id.bats`
@@ -346,7 +362,7 @@ teardown() {
 
 ## CI
 
-GitHub Actions runs `bats --recursive tests/` when changes are detected. PRs that fail tests are not merged.
+GitHub Actions runs the bats suite in parallel (`bats --jobs`, see [Test Harness](#test-harness-bats-core)) when changes are detected. PRs that fail tests are not merged.
 
 `tla.yml` runs TLC on every config in `spec/tla/` and compares each result with
 `spec/tla/manifest.txt` (`spec/tla/check.sh`, ADR-0022) when `spec/tla/` changes.

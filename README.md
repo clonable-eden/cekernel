@@ -203,6 +203,7 @@ tests/
 | [tmux](https://github.com/tmux/tmux) | Worker pane management (tmux backend) | No* |
 | git | Worktree creation/management | Yes |
 | [bats-core](https://bats-core.readthedocs.io/) | Test framework (development only) — `brew install bats-core`; CI pins v1.14.0 | No (dev) |
+| [GNU parallel](https://www.gnu.org/software/parallel/) | Parallel test runs with `bats --jobs` (development only) — `brew install parallel` | No (dev) |
 
 \* One backend is required: headless (default), WezTerm, or tmux. Set `CEKERNEL_BACKEND` env var to select. Headless requires no terminal.
 
