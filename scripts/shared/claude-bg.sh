@@ -110,13 +110,20 @@
 #       branch on them instead of `if`-coercing.
 #
 #   claude_bg_blocked_cause <token>
-#     — Echo, on one line, what a blocked session is waiting for:
-#       `waitingFor: <agents --json waitingFor>; needs: <job state needs>`.
-#       A part that cannot be read is left out; newlines inside a value
-#       are written as a literal `\n`. Exit 1 with no output when neither
-#       part is known. Call it BEFORE claude_bg_stop — the stop clears
-#       both. The line is free text for humans (logs, escalation
-#       comments), not a contract to parse.
+#     — Echo, as one JSON line, what a blocked session is waiting for.
+#       Fields (each left out when it is not known):
+#         waitingFor — `agents --json` waitingFor (e.g. "permission prompt")
+#         tool       — the tool of the pending call, from the job state
+#                      `needs` (`approve <Tool>: <input>`)
+#         program    — Bash only: the basename of the command's first
+#                      word, when that word is a plain program name or
+#                      path. Never an argument
+#         needs      — the job state `needs` in full, unescaped
+#       `needs` is the text of a command that was never approved and can
+#       hold secrets: the consumer decides what to publish (#785). The
+#       other three fields carry no command arguments.
+#       Exit 1 with no output when neither waitingFor nor needs is
+#       known. Call it BEFORE claude_bg_stop — the stop clears both.
 #
 #   claude_bg_spawn <cwd> [claude-args...]
 #     — Invoke `claude --bg <claude-args...>` in <cwd> with the nested-
@@ -277,12 +284,12 @@ claude_bg_token_alive() {
 # claude_bg_blocked_cause <token>
 claude_bg_blocked_cause() {
   local token="${1:?Usage: claude_bg_blocked_cause <token>}"
-  local one_line='gsub("\r?\n"; "\\n") | gsub("\t"; " ")'
 
   local json waiting_for=""
   if json=$(claude_bg_agents_json); then
     waiting_for=$(printf '%s\n' "$json" | jq -r --arg p "$token" \
-      "[.[] | select(.sessionId | startswith(\$p))][0].waitingFor // \"\" | ${one_line}" \
+      '[.[] | select(.sessionId | startswith($p))][0].waitingFor // ""
+       | if type == "string" then . else tojson end' \
       2>/dev/null) || waiting_for=""
   fi
 
@@ -291,14 +298,28 @@ claude_bg_blocked_cause() {
   local job_state="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/jobs/${token:0:8}/state.json"
   local needs=""
   if [[ -f "$job_state" ]]; then
-    needs=$(jq -r ".needs // \"\" | ${one_line}" "$job_state" 2>/dev/null) || needs=""
+    needs=$(jq -r '.needs // "" | if type == "string" then . else tojson end' \
+      "$job_state" 2>/dev/null) || needs=""
   fi
 
-  local cause=""
-  [[ -n "$waiting_for" ]] && cause="waitingFor: ${waiting_for}"
-  [[ -n "$needs" ]] && cause="${cause:+${cause}; }needs: ${needs}"
-  [[ -n "$cause" ]] || return 1
-  printf '%s\n' "$cause"
+  [[ -n "$waiting_for" || -n "$needs" ]] || return 1
+
+  # `needs` is `approve <Tool>: <input>`. Only the tool name and, for
+  # Bash, the first word of the command are split out: a word that is
+  # not a plain program name or path (e.g. `TOKEN=… cmd`) is not a
+  # program, and is left to the full text.
+  jq -cn --arg w "$waiting_for" --arg n "$needs" '
+    (($n | split("\n")[0] // "")
+      | (capture("^approve (?<tool>[A-Za-z0-9_.-]+)(: *(?<input>.*))?$") // null)) as $call
+    | (if $call != null and $call.tool == "Bash" then
+         (($call.input // "")
+           | (capture("^(?<p>[A-Za-z0-9_.+/-]{1,64})(\\s|$)") // null)
+           | if . then (.p | split("/") | last // "") else "" end)
+       else "" end) as $program
+    | (if $w != "" then {waitingFor: $w} else {} end)
+      + (if $call != null then {tool: $call.tool} else {} end)
+      + (if $program != "" then {program: $program} else {} end)
+      + (if $n != "" then {needs: $n} else {} end)'
 }
 
 # claude_bg_spawn <cwd> [claude-args...]

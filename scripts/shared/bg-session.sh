@@ -47,9 +47,10 @@
 #     projection — callers that need a degradation policy for
 #     query-failed / unknown-value must use bg_session_status instead.
 #   bg_session_blocked_cause <issue> [type]
-#     Echoes what a blocked session is waiting for (one line, see
-#     claude_bg_blocked_cause). Exit 1 with no output when there is no
-#     handle or nothing is known. Call it before bg_session_stop.
+#     Echoes what a blocked session is waiting for (one JSON line, see
+#     claude_bg_blocked_cause; its `needs` field is unpublished command
+#     text). Exit 1 with no output when there is no handle or nothing
+#     is known. Call it before bg_session_stop.
 #   bg_session_stop <issue> [type]
 #     Stops the session(s) via the claude-bg stop primitive. Never fails.
 

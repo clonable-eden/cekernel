@@ -22,10 +22,15 @@
 #                             (alive|blocked|stale-blocked|done|stopped|
 #                             not-listed|query-failed|unknown-value|
 #                             missing)
-#   backend_worker_blocked_cause — Echo, on one line, what a blocked
-#                             Worker is waiting for (issue); exit 1 with
-#                             no output when unknown. Readable only
-#                             before the session is stopped (#776)
+#   backend_worker_blocked_cause — Echo, as one JSON line, what a
+#                             blocked Worker is waiting for (issue):
+#                             waitingFor / tool / program / needs (see
+#                             claude_bg_blocked_cause). `needs` is the
+#                             full text of an unapproved command — the
+#                             caller decides what to publish (#785).
+#                             Exit 1 with no output when unknown.
+#                             Readable only before the session is
+#                             stopped (#776)
 #   backend_kill_worker     — Terminate a Worker (issue): session stop +
 #                             visualization cleanup on terminal backends
 #
