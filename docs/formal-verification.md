@@ -94,28 +94,52 @@ These hold for every slice unless a slice says otherwise.
 
 ## Spec ↔ script mapping
 
+The tables name each place by a landmark: a function, a `case` branch, or
+the call or command itself. They do not use line numbers, which move with
+every unrelated edit to a script. Each landmark identifies one place in the
+script.
+
 ### Slice 1: issue lock (`IssueLock.tla`, `IssueLockFixed.tla`)
 
-| Action | Script |
+`IssueLock.tla` models the directory lock that the #701 fix (`5235f6f`)
+removed from `issue_lock_acquire`. Its landmarks are in the script as it was
+before that commit (`git show 5235f6f^:scripts/shared/issue-lock.sh`), not in
+the current one.
+
+| Action (`IssueLock.tla`) | `issue-lock.sh` before `5235f6f`, in `issue_lock_acquire` |
 |---|---|
-| `Mkdir1`, `Mkdir2` | `issue-lock.sh` L85, L99 (`mkdir "$lock_dir"`) |
-| `Truncate`, `Fill` | L86, L100 (`echo "$$" > pid`: open(O_TRUNC), then write(2)) |
-| `CheckPid` / `ReadPid` | L92 (`-f pid`) / L94 (`cat pid`) |
-| `Verdict` | L95 (`_issue_lock_holder_alive`). An empty holder counts as dead (L58-60) |
-| `RmPid`, `Rmdir` | L97, L98 |
-| Fixed: `Ln1`, `Read`, `Guard`, `Recheck`, `Rm`, `Ln2`, `UpdateAndExit` | Proposed design in #701: `ln -s` lock, `mkdir lock.reap.H` guard, `readlink` re-check, `mv -f` holder update |
+| `Mkdir1`, `Mkdir2` | The first `mkdir "$lock_dir"`, and the second one after the stale lock is removed |
+| `Truncate`, `Fill` | `echo "$$" > "${lock_dir}/pid"` after each `mkdir`: open(O_TRUNC), then write(2) |
+| `CheckPid` / `ReadPid` | `[[ -f "$pid_file" ]]` / `holder_pid=$(cat "$pid_file")` |
+| `Verdict` | `_issue_lock_holder_alive "$holder_pid"`. An empty holder counts as dead (the `[[ -z "$holder" ]]` guard in `_issue_lock_holder_alive`) |
+| `RmPid`, `Rmdir` | `rm -f "$pid_file"`, `rmdir "$lock_dir"` |
+
+`IssueLockFixed.tla` models the symlink lock, which is the current
+`issue-lock.sh`.
+
+| Action (`IssueLockFixed.tla`) | `issue-lock.sh` |
+|---|---|
+| `Ln1` | `issue_lock_acquire`: `ln -sn "$$" "$lock"` |
+| `Read` | `issue_lock_acquire`: `holder=$(readlink "$lock")` |
+| `Verdict` | `issue_lock_acquire`: `_issue_lock_holder_alive "$holder"` |
+| `Guard` | `_issue_lock_reap`: `mkdir "$guard"` |
+| `Recheck` | `_issue_lock_reap`: `[[ "$(readlink "$lock")" == "$holder" ]]` |
+| `Rm` | `_issue_lock_reap`: `rm -f "$lock"` |
+| `Ln2` | `_issue_lock_reap`: `ln -sn "$new_holder" "$lock"` |
+| `Unguard` | `_issue_lock_reap`: `rmdir "$guard"` |
+| `UpdateAndExit` | `issue_lock_update_pid`: `ln -sn "$new_pid" "$tmp" && mv -f "$tmp" "$lock"` |
 
 ### Slice 2: state file and slots (`WorkerLifecycle.tla`)
 
 | Action | Script |
 |---|---|
-| `Spawn` | `spawn.sh` L72-93 (slot count), L173 NEW, L341 READY, folded into one step |
-| `WorkerIntend` + `WorkerCommit` | `phase-transition.sh` → `worker_state_write` (tmp + `mv`), and `notify-complete.sh` L29 |
+| `Spawn` | `spawn.sh`: the slot count (`active_worker_count` compared with `MAX_ORCH_CHILDREN`), `worker_state_write … NEW`, and `worker_state_write … READY`, folded into one step |
+| `WorkerIntend` + `WorkerCommit` | `phase-transition.sh` → `worker-state-write.sh` → `worker_state_write` (tmp + `mv`), and `notify-complete.sh`: `worker_state_write … TERMINATED "${RESULT}:${DETAIL}"` |
 | `WorkerBlock` / `WorkerUnblock` | permission dialog / `claude attach` approval |
-| `Watch` | `watch.sh` L247-255 (state poll), L273-386 (verdict) |
-| `Reread` + `WriteTerminated` | `watch.sh` L317-327 (blocked), L371-380 (crashed) |
+| `Watch` | `watch.sh` `watch_one`: the `worker_state_read` at the top of the `while` loop with its `TERMINATED` check (state poll), then `case "$wstatus"` on the `backend_worker_status` result (verdict) |
+| `Reread` + `WriteTerminated` | `watch.sh` `watch_one`. Blocked: in the `blocked)` branch, `worker_state_read`, then `worker_state_write … TERMINATED "blocked:…"`. Crashed: in the `worker_dead` block, `worker_state_read`, then `worker_state_write … TERMINATED "crashed:…"` |
 | `Timeout` | `watch.sh` timeout → `orchestrator.md` TERM → grace → `health-check.sh` → `--force` |
-| `Kill` / `Reap` | `cleanup-worktree.sh` L47-50 / L68-101 |
+| `Kill` / `Reap` | `cleanup-worktree.sh`. Kill: the `backend_stop_confirm` loop over the handle files, then `backend_kill_worker … \|\| true`. Reap: `git worktree remove --force` (skipped when `KEEP_WORKTREE` is `true`), then `rm -f` of `worker-${ISSUE_NUMBER}.state` |
 | `Fixes` "a"/"b"/"c" | #703 candidate fixes (not implemented) |
 
 ### Slice 3: human suspend (`Yield.tla`)
@@ -133,9 +157,9 @@ the liveness properties hold on the larger set.
 | Action | Script / protocol |
 |---|---|
 | `Suspend` | `orchctl suspend` (`cmd_suspend`): writes `SUSPEND` to the signal file in READY / RUNNING / WAITING |
-| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released, L41-54) |
+| `WorkerBoundary` | `phase-transition.sh` → `check-signal.sh`. On a signal: `notify-complete.sh cancelled` (lock released: the `*)` branch of `case "$RESULT"` calls `issue_lock_release`) |
 | `WorkerFinish` | `notify-complete.sh merged`. No signal check, so a late SUSPEND stays in the signal file until cleanup |
-| `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (L92-96, exit 2), then `issue_lock_acquire` for fresh and `--resume` alike (L98-106, the #700 handover). Without the lock, `issue_lock_update_pid` (L395) fails and `trap ERR` rolls back |
+| `SpawnFresh` / `Resume` | `spawn.sh`: slot guard (`active_worker_count` at or above `MAX_ORCH_CHILDREN` → `exit 2`), then the `issue_lock_acquire` call, for fresh and `--resume` alike (the #700 handover). Without the lock, the `issue_lock_update_pid` call fails and `trap rollback ERR` rolls back |
 | `Resume` guard | `orchestrator.md` Auto-Resume: the queue first, the Suspended Issues List only when the queue is empty |
 | `Resume` rollback branch | `orchestrator.md` Error Handling: a non-zero exit other than the listed exit 2 cases removes the issue from the list and escalates |
 | `Complete` | `orchestrator.md` result dispatch: `merged` → cleanup; `cancelled` / SUSPEND → Suspended Issues List, no cleanup |
