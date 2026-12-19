@@ -878,12 +878,12 @@ cmd_gc() {
     gc_root=$(resolve_repo_root)
   fi
 
-  # _gc_state_issue <path/worker-N.state> — print N
+  # _gc_state_issue <path/worker-N.state | path/worker-N.blocked-cause> — print N
   _gc_state_issue() {
     local name
     name=$(basename "$1")
     name="${name#worker-}"
-    echo "${name%.state}"
+    echo "${name%%.*}"
   }
 
   # ── Helper: is this record needed by a human resume? (#737) ──
@@ -901,16 +901,24 @@ cmd_gc() {
     [[ "$detail" == cancelled:SUSPEND* || "$detail" == crashed* ]]
   }
 
+  # A session holds kept records when it has a resumable state record,
+  # or the full text of a blocked cause (#792): worker-N.blocked-cause,
+  # which a human reads before resuming a blocked Worker. The blocked
+  # handler's cleanup has already deleted that Worker's state record, so
+  # the file itself is the record.
   _gc_session_has_resumable() {
     local sf
     for sf in "${1}"worker-*.state; do
       [[ -f "$sf" ]] || continue
       _gc_record_resumable "$sf" && return 0
     done
+    for sf in "${1}"worker-*.blocked-cause; do
+      [[ -f "$sf" ]] && return 0
+    done
     return 1
   }
 
-  # ── Helper: may a kept record be released? (#737) ──
+  # ── Helper: may a kept record be released? (#737, #792) ──
   # Only when it is verifiable that no worktree remains: the session's
   # reaped marker names exactly this gc's repo root, and that repo has no
   # .worktrees/issue/{N}-* — otherwise keep (ADR-0018: never reap on doubt).
@@ -1274,11 +1282,12 @@ cmd_gc() {
       [[ -d "$session_dir" ]] || continue
 
       # Keep the records a human resume needs (#737) unless it is
-      # verifiable that their worktree is gone.
+      # verifiable that their worktree is gone. A blocked cause is kept
+      # the same way, and its worker log with it (#792).
       local kept_sf kept_issue
-      for kept_sf in "$session_dir"worker-*.state; do
+      for kept_sf in "$session_dir"worker-*.state "$session_dir"worker-*.blocked-cause; do
         [[ -f "$kept_sf" ]] || continue
-        _gc_record_resumable "$kept_sf" || continue
+        [[ "$kept_sf" == *.blocked-cause ]] || _gc_record_resumable "$kept_sf" || continue
         kept_issue=$(_gc_state_issue "$kept_sf")
         _gc_record_releasable "$session_dir" "$kept_issue" && continue
         echo "${session_dir}:${kept_issue}" >> "$active_issues_file"
@@ -1312,7 +1321,7 @@ cmd_gc() {
       local reaped_marker="${session_dir}orchestrator.reaped"
       if _gc_marker_root "$session_dir" >/dev/null; then
         local marker_held=0 held_sf held_issue
-        for held_sf in "$session_dir"worker-*.state; do
+        for held_sf in "$session_dir"worker-*.state "$session_dir"worker-*.blocked-cause; do
           [[ -f "$held_sf" ]] || continue
           held_issue=$(_gc_state_issue "$held_sf")
           if [[ "$dry_run" -eq 0 ]] || \

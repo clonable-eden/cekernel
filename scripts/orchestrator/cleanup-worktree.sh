@@ -13,6 +13,9 @@
 # (zombie recovery must free the worktree).
 # ADR-0020: non-TERMINATED state is logged (REAP_EXIT) before deletion;
 # lifecycle logs are retained (gc handles orphan log cleanup).
+# worker-<issue>.blocked-cause (the full text of what a blocked Worker
+# waited on, written by watch.sh) lives as long as the worktree: kept
+# with it, removed with it (#792).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -131,6 +134,10 @@ rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.backend"
 rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.priority"
 # Payload file cleanup (wezterm backend: avoids send-text 1024-byte limit)
 rm -f "${CEKERNEL_IPC_DIR}/payload-${ISSUE_NUMBER}.b64"
+# Blocked-cause cleanup: only together with the worktree (#792)
+if [[ "$KEEP_WORKTREE" != "true" ]]; then
+  rm -f "${CEKERNEL_IPC_DIR}/worker-${ISSUE_NUMBER}.blocked-cause"
+fi
 
 # ADR-0020 Phase 1: lifecycle log is RETAINED (no longer deleted).
 # The record survives to gc's orphan sweep and post-mortem analysis.
@@ -139,11 +146,13 @@ rm -f "${CEKERNEL_IPC_DIR}/payload-${ISSUE_NUMBER}.b64"
 rmdir "${CEKERNEL_IPC_DIR}/logs" 2>/dev/null || true
 
 # A session gc reaped keeps orchestrator.reaped only while it holds
-# records (#737): the side that removes the last record removes it too.
+# records (#737, #792): the side that removes the last record removes it
+# too.
 if [[ -f "${CEKERNEL_IPC_DIR}/orchestrator.reaped" ]]; then
   _HELD_RECORD=0
-  for _held_state in "${CEKERNEL_IPC_DIR}"/worker-*.state; do
-    [[ -f "$_held_state" ]] && { _HELD_RECORD=1; break; }
+  for _held_file in "${CEKERNEL_IPC_DIR}"/worker-*.state \
+    "${CEKERNEL_IPC_DIR}"/worker-*.blocked-cause; do
+    [[ -f "$_held_file" ]] && { _HELD_RECORD=1; break; }
   done
   [[ "$_HELD_RECORD" -eq 0 ]] && rm -f "${CEKERNEL_IPC_DIR}/orchestrator.reaped"
 fi
