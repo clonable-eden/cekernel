@@ -1784,3 +1784,136 @@ make_blocked_cause_session() {
   assert_not_match "the kept log is not reported" "worker-10.log" "$output"
   assert_not_match "the marker is not reported for removal" "would remove reaped marker" "$output"
 }
+
+# ── gc: records left in a session without a token are reported (#795) ──
+# Without a session token gc cannot judge whether the Orchestrator is
+# alive, so it writes no reaped marker and never releases what the
+# session holds. It names each kept file and its worktree so that a human
+# can remove it. Nothing is deleted.
+
+# make_tokenless_blocked_session <session-dir> <issue> [repo-root]
+# An interactive Orchestrator's session (or one whose token capture
+# failed, when repo-root is given) after the blocked handler's cleanup.
+make_tokenless_blocked_session() {
+  local sdir="$1" issue="$2" root="${3:-}"
+  mkdir -p "${sdir}/logs"
+  [[ -n "$root" ]] && echo "$root" > "${sdir}/orchestrator.repo-root"
+  echo "needs: approve Bash: make deploy" > "${sdir}/worker-${issue}.blocked-cause"
+  echo "WORKER_BLOCKED_CAUSE" > "${sdir}/logs/worker-${issue}.log"
+}
+
+@test "gc reports a blocked cause left in a session without a token, and keeps it" {
+  mock_claude
+  make_gc_repo
+  make_tokenless_blocked_session "$IPC" 10 "$GC_ROOT"
+
+  run bash "$ORCHCTL" gc
+  assert_eq "gc exit 0" "0" "$status"
+  assert_match "names the file and that no worktree is left" \
+    "blocked cause kept in a session without a token: ${IPC}/worker-10.blocked-cause \(worktree: none\)" "$output"
+  assert_match "names the worker log" "${IPC}/logs/worker-10.log" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+  assert_not_exists "no reaped marker without a token" "${IPC}/orchestrator.reaped"
+  assert_not_exists "no claude stop without a token" "${MOCK_CLAUDE_STATE_DIR}/stop.log"
+}
+
+@test "gc reports the worktree a token-less session's blocked cause belongs to" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_tokenless_blocked_session "$IPC" 10 "$GC_ROOT"
+
+  run bash "$ORCHCTL" gc
+  assert_match "names the worktree" \
+    "worker-10.blocked-cause \(worktree: ${GC_ROOT}/.worktrees/issue/10-x\)" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+}
+
+@test "gc reports an unknown worktree when the token-less session records no repo root" {
+  mock_claude
+  make_tokenless_blocked_session "$IPC" 10
+
+  run bash "$ORCHCTL" gc
+  assert_match "worktree is unknown" "worker-10.blocked-cause \(worktree: unknown" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+}
+
+@test "gc reports a token-less session's blocked cause without a worker log" {
+  mock_claude
+  make_tokenless_blocked_session "$IPC" 10
+  rm "${IPC}/logs/worker-10.log"
+
+  run bash "$ORCHCTL" gc
+  assert_match "reports the cause" "without a token: ${IPC}/worker-10.blocked-cause" "$output"
+  assert_not_match "names no log" "worker-10.log" "$output"
+}
+
+@test "gc --dry-run reports a token-less session's blocked cause the same way" {
+  mock_claude
+  make_gc_repo
+  make_tokenless_blocked_session "$IPC" 10 "$GC_ROOT"
+
+  run bash "$ORCHCTL" gc --dry-run
+  assert_eq "gc exit 0" "0" "$status"
+  assert_match "names the file and that no worktree is left" \
+    "blocked cause kept in a session without a token: ${IPC}/worker-10.blocked-cause \(worktree: none\)" "$output"
+  assert_not_match "does not announce a removal" "would remove.*worker-10" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+}
+
+@test "gc reports resume records left in a session without a token, and nothing else" {
+  mock_claude
+  mkdir -p "$IPC"
+  echo "$GC_SUSPENDED_LINE" > "${IPC}/worker-11.state"
+  echo "$GC_CRASHED_LINE" > "${IPC}/worker-12.state"
+  echo "TERMINATED:2026-12-01T10:00:00Z:ci-passed:42" > "${IPC}/worker-13.state"
+
+  run bash "$ORCHCTL" gc
+  assert_match "reports the suspended record" \
+    "resume record kept in a session without a token: ${IPC}/worker-11.state \(worktree: unknown" "$output"
+  assert_match "reports the crashed record" \
+    "resume record kept in a session without a token: ${IPC}/worker-12.state" "$output"
+  assert_not_match "a finished worker's record is not reported" \
+    "without a token: ${IPC}/worker-13.state" "$output"
+  assert_file_exists "suspended record kept" "${IPC}/worker-11.state"
+  assert_file_exists "crashed record kept" "${IPC}/worker-12.state"
+  assert_not_exists "finished record swept as before" "${IPC}/worker-13.state"
+}
+
+@test "gc says nothing about a token-less session that holds no kept record" {
+  mock_claude
+  mkdir -p "$IPC"
+  echo "TERMINATED:2026-12-01T10:00:00Z:ci-passed:42" > "${IPC}/worker-13.state"
+
+  run bash "$ORCHCTL" gc
+  assert_not_match "no report" "without a token" "$output"
+}
+
+@test "gc does not report the blocked cause of a session it reaped as token-less" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  mock_bin gh 'echo OPEN'
+
+  run_gc_in "$GC_REPO"
+  assert_not_match "not reported while reaping" "without a token" "$output"
+  assert_file_exists "marker written" "${IPC}/orchestrator.reaped"
+
+  run_gc_in "$GC_REPO"
+  assert_not_match "not reported once the token is gone" "without a token" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+}
+
+@test "gc does not report the blocked cause of a session whose orchestrator is alive" {
+  mock_claude
+  make_blocked_cause_session "$IPC" 10
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+
+  run bash "$ORCHCTL" gc
+  assert_not_match "no report" "without a token" "$output"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+}
