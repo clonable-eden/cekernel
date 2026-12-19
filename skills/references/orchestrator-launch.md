@@ -78,6 +78,8 @@ Environment bootstrap (run at the start of every Bash call):
   source "<ipc-dir>/env.sh" && verify-env.sh
 ```
 
+Keep the first line exactly in this form (`Process the following issues: #N title, #M title, ...`): `/postmortem` finds the Orchestrator transcript by it once `orchctl gc` has reclaimed the IPC directory (`transcript_locate_orchestrator_by_issue`, #778).
+
 The `<ipc-dir>` is the literal `CEKERNEL_IPC_DIR` path (from Step D). `env.sh` sets all `CEKERNEL_*` variables (session ID, env profile, agent names, etc.) and `PATH`. Do **not** list individual variable values in the prompt — `env.sh` is the sole delivery channel (#652).
 
 **MUST NOT**: do not include Worker spawn instructions using Agent tool language (`subagent_type`, `Agent(worker)`, etc.) in the prompt. Workers are spawned by the Orchestrator via `spawn-worker.sh` (Bash); the Reviewer is invoked by the Orchestrator itself as a subagent, following its own agent definition.
