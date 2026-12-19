@@ -1156,6 +1156,45 @@ cmd_gc() {
     [[ $((sb_now - sb_newest)) -ge "$stale_blocked_grace" ]]
   }
 
+  # ── Helper: report the records a token-less session keeps (#795) ──
+  # Without a token gc writes no reaped marker, so step 4 never releases
+  # the session's blocked causes (which may hold secrets) or resume
+  # records. Name each one, and its worktree, for a human to remove.
+  # Nothing is deleted here (ADR-0018 — never reap on doubt).
+  # The worktree is looked up under the session's own repo root; a
+  # session that records none (an interactive Orchestrator) is "unknown".
+  _gc_report_tokenless_records() {
+    local sdir="$1" root="" rec issue wt wt_status log removal
+    if [[ -f "${sdir}orchestrator.repo-root" ]]; then
+      root=$(head -n 1 "${sdir}orchestrator.repo-root")
+    fi
+    for rec in "${sdir}"worker-*.blocked-cause "${sdir}"worker-*.state; do
+      [[ -f "$rec" ]] || continue
+      [[ "$rec" == *.blocked-cause ]] || _gc_record_resumable "$rec" || continue
+      issue=$(_gc_state_issue "$rec")
+
+      if [[ -z "$root" ]]; then
+        wt_status="unknown, the session records no repo root"
+      else
+        wt_status="none"
+        for wt in "${root}/.worktrees/issue/${issue}-"*; do
+          [[ -e "$wt" ]] || continue
+          wt_status="$wt"
+          break
+        done
+      fi
+
+      if [[ "$rec" == *.blocked-cause ]]; then
+        log="${sdir}logs/worker-${issue}.log"
+        removal="remove it"
+        [[ -f "$log" ]] && removal="remove it and the worker log ${log}"
+        echo "gc: blocked cause kept in a session without a token: ${rec} (worktree: ${wt_status}) — ${removal} by hand once the permission is resolved" >&2
+      else
+        echo "gc: resume record kept in a session without a token: ${rec} (worktree: ${wt_status}) — resume the Worker with 'orchctl resume', or give the issue up with 'CEKERNEL_SESSION_ID=$(basename "$sdir") cleanup-worktree.sh ${issue}'" >&2
+      fi
+    done
+  }
+
   # ── 3. Clean stale orchestrator sessions (ADR-0016 Phase 2) ──
   # Liveness is session-ID based via the ADR-0018 verdict: only a
   # verifiable done/stopped/not-listed verdict is dead — query-failed
@@ -1179,6 +1218,12 @@ cmd_gc() {
         # flight (#744): report them so a human can decide.
         if [[ -f "${session_dir}env.sh" || -f "${session_dir}orchestrator.settings.json" ]]; then
           echo "gc: untracked orchestrator metadata (no session token) left in place: ${session_dir} — a launch may be in progress; otherwise check 'claude agents' and remove it by hand" >&2
+        fi
+        # A session gc already reaped has a marker: step 4 releases its
+        # records. Any other token-less session keeps them for good, so
+        # say so (#795).
+        if [[ ! -f "${session_dir}orchestrator.reaped" ]]; then
+          _gc_report_tokenless_records "$session_dir"
         fi
         continue
       fi
