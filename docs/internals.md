@@ -45,7 +45,7 @@ scripts/orchestrator/watch-logs.sh 4           # Specific Worker
 ### Log Lifecycle
 
 - **Creation**: `spawn.sh` creates on Worker spawn
-- **Writing**: `spawn.sh` (SPAWN), `notify-complete.sh` (COMPLETE/FAILED)
+- **Writing**: `spawn.sh` (SPAWN), `notify-complete.sh` (COMPLETE/FAILED), `watch.sh` (supervision events, e.g. `WORKER_BLOCKED_CAUSE` — what a blocked session was waiting for, #776)
 - **Deletion**: `cleanup-worktree.sh` deletes during worktree cleanup
 
 ## Transcript Discovery
@@ -101,6 +101,70 @@ Use `process-status.sh` to check active processes (Workers and Reviewers) in the
 scripts/orchestrator/process-status.sh
 # {"issue":4,"type":"worker","worktree":"/path/.worktrees/issue/4-...","uptime":"12m","state":"RUNNING","state_detail":"phase1:implement"}
 ```
+
+## Resuming a Blocked Worker
+
+A Worker that stalls on a permission dialog is stopped by `watch.sh` and
+recorded as `TERMINATED:blocked`. The Orchestrator escalates it and never
+resumes it itself: the cause is a permission only a human can grant.
+This is the one way back (#776). `orchctl resume` refuses
+`TERMINATED:blocked`; whether it should hand a resumed Worker to an
+Orchestrator is decided in #779.
+
+**1. Find the cause.** `watch.sh` reads it before it stops the session —
+afterwards neither `claude agents --json` nor the transcript has it
+(see `claude-code-constraints.md`, Background Agent Sessions).
+
+| Where | What | Lifetime |
+|-------|------|----------|
+| Escalation comment on the issue | `Cause:` block | permanent |
+| `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; needs: approve <Tool>: <input>)` | the Orchestrator's transcript |
+| `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: …` | until `orchctl gc` sweeps the log |
+| `worker-<issue>.state` | `TERMINATED:<timestamp>:blocked:<detail>` | until the escalation cleanup deletes it |
+
+A newline inside the command is written as a literal `\n`. `cause not
+available` means the job state file could not be read; the session then
+has to be caught while it is blocked (step 3).
+
+**2. Resolve the permission.** Either allow the tool call in the settings
+the Worker session loads (the target repository's
+`.claude/settings.json` `permissions.allow`, see
+`claude-code-constraints.md`, Permission Model), or decide to approve it
+by hand in step 3. Without one of the two the resumed Worker stalls on
+the same call again (test-cekernel#219).
+
+**3. Resume.** From the repository root:
+
+```bash
+spawn-worker.sh --resume <issue>
+```
+
+It prints `session: <id>` — note it for step 5. The Worker continues from
+the worktree state (interrupted resume, `agents/worker.md`). **No
+Orchestrator watches this Worker**: nothing detects a second stall, and
+nothing reviews or cleans up after it. Check on it with `/orchctl ps`; a
+`blocked` verdict means it waits on a dialog again — `claude attach
+<short-id>` to see and approve it.
+
+**4. Review and merge by hand.** The Worker ends with a Result comment on
+the issue (`ci-passed` and the PR number). No Reviewer runs. Review the
+PR and merge it yourself.
+
+**5. Clean up by hand.** With the session ID from step 3:
+
+```bash
+export CEKERNEL_SESSION_ID=<id>
+cleanup-worktree.sh <issue>
+source issue-lock.sh && issue_lock_release "$(git rev-parse --show-toplevel)" <issue>
+```
+
+`ci-passed` keeps the issue lock for an Orchestrator that is not there,
+so the release is yours.
+
+To give the issue up instead of resuming, run the two cleanup commands
+right away (no session ID is needed: the escalation already removed the
+Worker's records). This deletes the worktree and any commit that was
+never pushed.
 
 ## IPC: Session Scope
 
