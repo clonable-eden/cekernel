@@ -625,7 +625,8 @@ teardown() {
 # `claude stop` clears it. watch.sh reads it before the stop. The result
 # detail and the state record end up in an issue comment, so they carry
 # the tool and program name only; the command text stays local — in the
-# worktree (.cekernel-blocked-cause) and in the worker log.
+# IPC directory (worker-<issue>.blocked-cause) and in the worker log. It
+# is never written to the worktree, where a commit could pick it up (#792).
 
 # Build a repository with a worktree for <issue>, cd into the repository
 # and set WORKTREE.
@@ -657,7 +658,12 @@ blocked_session() {
 
 # The path that a result detail gives for the full text
 full_text_path() {
-  echo "$1" | sed -n 's/.*full text: \(.*\.cekernel-blocked-cause\).*/\1/p'
+  echo "$1" | sed -n 's/.*full text: \(.*\.blocked-cause\).*/\1/p'
+}
+
+# The files git sees as new or changed in WORKTREE
+worktree_changes() {
+  git -C "$WORKTREE" status --porcelain --untracked-files=all --ignored
 }
 
 @test "watch publishes the tool and program of a blocked session, not the arguments" {
@@ -680,34 +686,31 @@ full_text_path() {
   assert_not_match "the state record has no argument" "deploy|s3cr3t" "$state_record"
 }
 
-@test "watch keeps the full command in the worktree and the worker log" {
+@test "watch keeps the full command in the IPC directory and the worker log" {
   make_issue_worktree 724
   blocked_session 724 "approve Bash: make deploy --token=s3cr3t"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 724
-  assert_eq "the detail points at the file in the worktree" \
-    "${WORKTREE}/.cekernel-blocked-cause" \
+  local file="${CEKERNEL_IPC_DIR}/worker-724.blocked-cause"
+  assert_eq "the detail points at the file in the IPC directory" "$file" \
     "$(full_text_path "$(echo "$output" | jq -r '.detail')")"
   assert_match "the file keeps the full command" \
-    "approve Bash: make deploy --token=s3cr3t" \
-    "$(cat "${WORKTREE}/.cekernel-blocked-cause")"
+    "approve Bash: make deploy --token=s3cr3t" "$(cat "$file")"
   assert_eq "the file is readable by its owner only" "-rw-------" \
-    "$(ls -l "${WORKTREE}/.cekernel-blocked-cause" | cut -c1-10)"
+    "$(ls -l "$file" | cut -c1-10)"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-724.log")"
 }
 
-@test "watch does not leave the full command in files git would commit" {
+@test "watch writes nothing to the worktree of a blocked session" {
+  # The repository has no ignore rule for cekernel files (#792)
   make_issue_worktree 725
-  echo ".cekernel*" > "${WORKTREE}/.gitignore"
-  git -C "$WORKTREE" add .gitignore
   blocked_session 725 "approve Bash: make deploy"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 725
-  assert_file_exists "the full text file" "${WORKTREE}/.cekernel-blocked-cause"
-  assert_eq "nothing untracked" "" \
-    "$(git -C "$WORKTREE" status --porcelain --untracked-files=all | grep -v '^A  .gitignore$' || true)"
+  assert_file_exists "the full text file" "${CEKERNEL_IPC_DIR}/worker-725.blocked-cause"
+  assert_eq "the worktree has no new file, ignored or not" "" "$(worktree_changes)"
 }
 
 @test "watch names the tool only when the pending call is not a Bash command" {
@@ -750,7 +753,7 @@ EOF"
   assert_eq "the state record is one line" "1" \
     "$(wc -l < "${CEKERNEL_IPC_DIR}/worker-721.state" | tr -d ' ')"
   assert_match "the file keeps the script" 'open\("Makefile", "w"\)' \
-    "$(cat "${WORKTREE}/.cekernel-blocked-cause")"
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-721.blocked-cause")"
   assert_eq "the cause is one line of the worker log" "1" \
     "$(grep -c "Makefile" "${CEKERNEL_IPC_DIR}/logs/worker-721.log")"
 }
@@ -763,7 +766,7 @@ EOF"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 728
   assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
-  local file="${WORKTREE}/.cekernel-blocked-cause"
+  local file="${CEKERNEL_IPC_DIR}/worker-728.blocked-cause"
   local log="${CEKERNEL_IPC_DIR}/logs/worker-728.log"
   [ "$(wc -c < "$file")" -lt 6000 ]
   [ "$(wc -c < "$log")" -lt 8000 ]
@@ -788,14 +791,15 @@ EOF"
   detail=$(echo "$output" | jq -r '.detail')
   assert_match "the error detail names the program" "program: make" "$detail"
   assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
-  assert_eq "the detail points at the file in the worktree" \
-    "${WORKTREE}/.cekernel-blocked-cause" "$(full_text_path "$detail")"
+  assert_eq "the detail points at the file in the IPC directory" \
+    "${CEKERNEL_IPC_DIR}/worker-722.blocked-cause" "$(full_text_path "$detail")"
+  assert_eq "the worktree has no new file, ignored or not" "" "$(worktree_changes)"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-722.log")"
 }
 
-@test "watch points at the worker log when the issue has no worktree" {
+@test "watch keeps the full command when the issue has no worktree" {
   blocked_session 729 "approve Bash: make deploy --token=s3cr3t"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 729
@@ -803,8 +807,11 @@ EOF"
   local detail
   detail=$(echo "$output" | jq -r '.detail')
   assert_match "detail names the program" "program: make" "$detail"
-  assert_match "detail points at the worker log" \
-    "full text: ${CEKERNEL_IPC_DIR}/logs/worker-729.log" "$detail"
+  assert_eq "the detail points at the file in the IPC directory" \
+    "${CEKERNEL_IPC_DIR}/worker-729.blocked-cause" "$(full_text_path "$detail")"
+  assert_match "the file keeps the full command" \
+    "approve Bash: make deploy --token=s3cr3t" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-729.blocked-cause")"
   assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
   assert_match "the worker log keeps the full command" \
     "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
@@ -827,7 +834,7 @@ EOF"
   assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
   assert_match "detail says the cause is unknown" "cause not available" \
     "$(echo "$output" | jq -r '.detail')"
-  assert_not_exists "no full text file" "${WORKTREE}/.cekernel-blocked-cause"
+  assert_not_exists "no full text file" "${CEKERNEL_IPC_DIR}/worker-723.blocked-cause"
 }
 
 # ── ADR-0025 item 5: --chunk flag, parent liveness, signal cleanup ──
