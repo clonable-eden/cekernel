@@ -31,6 +31,10 @@ setup() {
   export CEKERNEL_BACKEND=headless
   export CEKERNEL_POLL_INTERVAL=1
   export CEKERNEL_WORKER_TIMEOUT=10
+
+  # watch.sh looks the worktree of a blocked issue up with `git worktree
+  # list`: run outside any repository unless a test builds its own.
+  cd "$BATS_TEST_TMPDIR"
 }
 
 teardown() {
@@ -616,21 +620,49 @@ teardown() {
     "$(cat "${CEKERNEL_IPC_DIR}/worker-712.state")"
 }
 
-# ── blocked: record what the session was waiting for (#776) ──
+# ── blocked: record what the session was waiting for (#776, #785) ──
 # The pending tool call is readable only while the session is blocked:
-# `claude stop` clears it. watch.sh reads it before the stop and keeps it
-# in the result, the state record and the worker log.
+# `claude stop` clears it. watch.sh reads it before the stop. The result
+# detail and the state record end up in an issue comment, so they carry
+# the tool and program name only; the command text stays local — in the
+# worktree (.cekernel-blocked-cause) and in the worker log.
 
-@test "watch records the pending tool call of a blocked session" {
-  worker_state_write 720 RUNNING "phase1:implement"
-  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-720.worker"
-  local blocked
-  blocked="[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
-  mock_claude_enqueue_agents "$blocked"
-  mock_claude_enqueue_agents "$blocked"
+# Build a repository with a worktree for <issue>, cd into the repository
+# and set WORKTREE.
+make_issue_worktree() {
+  local issue="$1"
+  local repo="${BATS_TEST_TMPDIR}/repo"
+  git init -q "$repo"
+  git -C "$repo" -c user.name=test -c user.email=test@example.com \
+    commit -q --allow-empty -m init
+  git -C "$repo" worktree add -q -b "issue/${issue}-blocked" \
+    "${repo}/.worktrees/issue/${issue}-blocked"
+  WORKTREE=$(cd "${repo}/.worktrees/issue/${issue}-blocked" && pwd -P)
+  cd "$repo"
+}
+
+# Start a blocked session for <issue> that stops when asked, waiting on <needs>
+blocked_session() {
+  local issue="$1" needs="$2"
+  worker_state_write "$issue" RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-${issue}.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
   mock_claude_enqueue_agents \
     "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
-  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy"
+  mock_claude_job_needs "$TOKEN" "$needs"
+}
+
+# The path that a result detail gives for the full text
+full_text_path() {
+  echo "$1" | sed -n 's/.*full text: \(.*\.cekernel-blocked-cause\).*/\1/p'
+}
+
+@test "watch publishes the tool and program of a blocked session, not the arguments" {
+  make_issue_worktree 720
+  blocked_session 720 "approve Bash: make deploy --token=s3cr3t"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 720
   assert_eq "watch exits non-zero" "1" "$status"
@@ -638,22 +670,71 @@ teardown() {
   local detail
   detail=$(echo "$output" | jq -r '.detail')
   assert_match "detail names waitingFor" "waitingFor: permission prompt" "$detail"
-  assert_match "detail names the pending tool call" "needs: approve Bash: make deploy" "$detail"
-  assert_match "the state record keeps the cause" "needs: approve Bash: make deploy" \
-    "$(cat "${CEKERNEL_IPC_DIR}/worker-720.state")"
-  assert_match "the worker log keeps the cause" \
-    "WORKER_BLOCKED_CAUSE .*needs: approve Bash: make deploy" \
-    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-720.log")"
+  assert_match "detail names the tool" "tool: Bash" "$detail"
+  assert_match "detail names the program" "program: make" "$detail"
+  assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
+  assert_not_match "stderr has no argument" "deploy|s3cr3t" "$stderr"
+  local state_record
+  state_record=$(cat "${CEKERNEL_IPC_DIR}/worker-720.state")
+  assert_match "the state record names the program" "program: make" "$state_record"
+  assert_not_match "the state record has no argument" "deploy|s3cr3t" "$state_record"
+}
+
+@test "watch keeps the full command in the worktree and the worker log" {
+  make_issue_worktree 724
+  blocked_session 724 "approve Bash: make deploy --token=s3cr3t"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 724
+  assert_eq "the detail points at the file in the worktree" \
+    "${WORKTREE}/.cekernel-blocked-cause" \
+    "$(full_text_path "$(echo "$output" | jq -r '.detail')")"
+  assert_match "the file keeps the full command" \
+    "approve Bash: make deploy --token=s3cr3t" \
+    "$(cat "${WORKTREE}/.cekernel-blocked-cause")"
+  assert_match "the worker log keeps the full command" \
+    "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
+    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-724.log")"
+}
+
+@test "watch does not leave the full command in files git would commit" {
+  make_issue_worktree 725
+  echo ".cekernel*" > "${WORKTREE}/.gitignore"
+  git -C "$WORKTREE" add .gitignore
+  blocked_session 725 "approve Bash: make deploy"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 725
+  assert_file_exists "the full text file" "${WORKTREE}/.cekernel-blocked-cause"
+  assert_eq "nothing untracked" "" \
+    "$(git -C "$WORKTREE" status --porcelain --untracked-files=all | grep -v '^A  .gitignore$' || true)"
+}
+
+@test "watch names the tool only when the pending call is not a Bash command" {
+  make_issue_worktree 726
+  blocked_session 726 "approve Write: /etc/secret.conf"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 726
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_match "detail names the tool" "tool: Write" "$detail"
+  assert_not_match "detail names no program" "program:" "$detail"
+  assert_not_match "the result line has no input" "secret.conf" "$output"
+}
+
+@test "watch names no program when the command starts with an env assignment" {
+  make_issue_worktree 727
+  blocked_session 727 "approve Bash: API_TOKEN=s3cr3t curl https://example.com"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 727
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_match "detail names the tool" "tool: Bash" "$detail"
+  assert_not_match "the result line has no part of the command" \
+    "program:|API_TOKEN|s3cr3t|curl" "$output"
 }
 
 @test "watch emits valid JSON when the pending command has quotes and newlines" {
-  worker_state_write 721 RUNNING "phase1:implement"
-  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-721.worker"
-  mock_claude_enqueue_agents \
-    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
-  mock_claude_enqueue_agents \
-    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
-  mock_claude_job_needs "$TOKEN" "approve Bash: python3 - <<'EOF'
+  make_issue_worktree 721
+  blocked_session 721 "approve Bash: python3 - <<'EOF'
 open(\"Makefile\", \"w\")
 EOF"
 
@@ -661,29 +742,75 @@ EOF"
   assert_eq "watch exits non-zero" "1" "$status"
   assert_eq "one result line" "1" "${#lines[@]}"
   assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
-  assert_match "detail keeps the command" 'open\("Makefile", "w"\)' \
+  assert_match "detail names the program" "program: python3" \
     "$(echo "$output" | jq -r '.detail')"
+  assert_not_match "the result line has no part of the script" "Makefile" "$output"
   assert_eq "the state record is one line" "1" \
     "$(wc -l < "${CEKERNEL_IPC_DIR}/worker-721.state" | tr -d ' ')"
+  assert_match "the file keeps the script" 'open\("Makefile", "w"\)' \
+    "$(cat "${WORKTREE}/.cekernel-blocked-cause")"
+  assert_eq "the cause is one line of the worker log" "1" \
+    "$(grep -c "Makefile" "${CEKERNEL_IPC_DIR}/logs/worker-721.log")"
 }
 
-@test "watch reports and logs the cause even when the blocked session survives the stop" {
+@test "watch caps the length of the full command it keeps" {
+  make_issue_worktree 728
+  local long
+  long=$(printf 'x%.0s' $(seq 1 20000))
+  blocked_session 728 "approve Bash: make ${long}END"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 728
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  local file="${WORKTREE}/.cekernel-blocked-cause"
+  local log="${CEKERNEL_IPC_DIR}/logs/worker-728.log"
+  [ "$(wc -c < "$file")" -lt 6000 ]
+  [ "$(wc -c < "$log")" -lt 8000 ]
+  assert_not_match "the tail is cut from the file" "END" "$(cat "$file")"
+  assert_match "the file says it was truncated" "truncated" "$(cat "$file")"
+  assert_match "the log says it was truncated" "WORKER_BLOCKED_CAUSE .*truncated" "$(cat "$log")"
+  [ "${#output}" -lt 1000 ]
+  [ "$(wc -c < "${CEKERNEL_IPC_DIR}/worker-728.state")" -lt 1000 ]
+}
+
+@test "watch keeps the cause local even when the blocked session survives the stop" {
+  make_issue_worktree 722
   worker_state_write 722 RUNNING "phase1:implement"
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-722.worker"
   mock_claude_enqueue_agents \
     "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
-  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy"
+  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy --token=s3cr3t"
 
   run --separate-stderr bash "$WATCH_SCRIPT" 722
   assert_eq "result is error (escalation)" "error" "$(echo "$output" | jq -r '.result')"
-  assert_match "the worker log keeps the cause" \
-    "WORKER_BLOCKED_CAUSE .*needs: approve Bash: make deploy" \
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_match "the error detail names the program" "program: make" "$detail"
+  assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
+  assert_eq "the detail points at the file in the worktree" \
+    "${WORKTREE}/.cekernel-blocked-cause" "$(full_text_path "$detail")"
+  assert_match "the worker log keeps the full command" \
+    "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
     "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-722.log")"
-  assert_match "the error detail names the cause" "needs: approve Bash: make deploy" \
-    "$(echo "$output" | jq -r '.detail')"
+}
+
+@test "watch points at the worker log when the issue has no worktree" {
+  blocked_session 729 "approve Bash: make deploy --token=s3cr3t"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 729
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_match "detail names the program" "program: make" "$detail"
+  assert_match "detail points at the worker log" \
+    "full text: ${CEKERNEL_IPC_DIR}/logs/worker-729.log" "$detail"
+  assert_not_match "the result line has no argument" "deploy|s3cr3t" "$output"
+  assert_match "the worker log keeps the full command" \
+    "WORKER_BLOCKED_CAUSE .*approve Bash: make deploy --token=s3cr3t" \
+    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-729.log")"
 }
 
 @test "watch still reports blocked when the cause cannot be read" {
+  make_issue_worktree 723
   worker_state_write 723 RUNNING "phase1:implement"
   echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-723.worker"
   mock_claude_enqueue_agents \
@@ -698,6 +825,7 @@ EOF"
   assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
   assert_match "detail says the cause is unknown" "cause not available" \
     "$(echo "$output" | jq -r '.detail')"
+  assert_not_exists "no full text file" "${WORKTREE}/.cekernel-blocked-cause"
 }
 
 # ── ADR-0025 item 5: --chunk flag, parent liveness, signal cleanup ──
