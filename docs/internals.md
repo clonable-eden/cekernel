@@ -11,7 +11,7 @@ $CEKERNEL_VAR_DIR/ipc/{CEKERNEL_SESSION_ID}/
 ├── orchestrator.claude-session-id # Claude Code session UUID (captured by spawn-orchestrator.sh)
 ├── orchestrator.spawned  # Orchestrator spawn timestamp (epoch, spawn-orchestrator.sh)
 ├── orchestrator.repo-root # Absolute repo root of the session (spawn-orchestrator.sh, #737)
-├── orchestrator.reaped   # gc reaped the dead Orchestrator but kept resume records: verdict, reaped_at, repo_root (#737)
+├── orchestrator.reaped   # gc reaped the dead Orchestrator but kept resume records or a blocked cause: verdict, reaped_at, repo_root (#737, #792)
 ├── env.sh                # Orchestrator env delivery script (#652, spawn-orchestrator.sh)
 ├── orchestrator.settings.json # Merged --settings file, owner-only (#702, spawn-orchestrator.sh)
 ├── repo                  # Repo name for orchctl ls/ps filtering (orchestrator-launch)
@@ -19,6 +19,7 @@ $CEKERNEL_VAR_DIR/ipc/{CEKERNEL_SESSION_ID}/
 ├── worker-4.type         # Agent type: worker or reviewer (spawn.sh)
 ├── worker-4.backend      # Resolved backend name (spawn.sh)
 ├── worker-4.signal       # Pending signal: TERM/SUSPEND (send-signal.sh)
+├── worker-4.blocked-cause # Full text of what a blocked Worker #4 waited on, owner-only (watch.sh, #792)
 ├── handle-4.worker       # Opaque session token / PID handle (bg-session.sh)
 ├── pane-4.worker         # WezTerm/tmux pane target (backends, legacy liveness)
 ├── worker-7.state        # Worker #7 state file
@@ -125,20 +126,36 @@ stays on the machine that ran the Worker (#785):
 | Escalation comment on the issue | `Cause:` block — the summary, with the path of the full text | permanent |
 | `watch.sh` result line, `detail` | `Worker session is waiting on a permission dialog (waitingFor: …; tool: <Tool>; program: <program>; full text: <path>)` | the Orchestrator's transcript |
 | `worker-<issue>.state` | `TERMINATED:<timestamp>:blocked:<detail>` (the same summary) | until the escalation cleanup deletes it |
-| `<worktree>/.cekernel-blocked-cause` | **full text**: `waitingFor`, tool, program, and the command as it was asked | as long as the worktree is kept; the next stall overwrites it |
-| `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | **full text** on one line: `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: approve <Tool>: <input>` | until `orchctl gc` sweeps the log |
+| `${CEKERNEL_IPC_DIR}/worker-<issue>.blocked-cause` | **full text**: `waitingFor`, tool, program, and the command as it was asked | as long as the worktree is kept; the next stall overwrites it |
+| `${CEKERNEL_IPC_DIR}/logs/worker-<issue>.log` | **full text** on one line: `WORKER_BLOCKED_CAUSE issue=#<issue> waitingFor: …; needs: approve <Tool>: <input>` | as long as the file above is kept; then until `orchctl gc` sweeps the log |
 
 `program:` is left out when the tool is not Bash or the command does not
 start with a plain program name (e.g. `TOKEN=… curl …`). `full text:`
-names the worker log when the worktree could not be found. The full text
+names the worker log when the file could not be written. The full text
 is cut at 4096 characters, and says so when it was cut. In the worker log
 a newline inside the command is written as a literal `\n`. `cause not
 available` means neither `waitingFor` nor the job state file could be
 read; the session then has to be caught while it is blocked (step 3).
 
-`.cekernel-blocked-cause` is created readable by its owner only and is
-covered by the `.cekernel*` entry that the target repository's
-`.gitignore` needs for the other runtime files, so it is not committed.
+`worker-<issue>.blocked-cause` is created readable by its owner only. It
+is in the IPC directory, outside the repository, and nothing is written
+to the worktree: no ignore rule of the target repository is needed to
+keep the command out of a commit (#792).
+
+The file lives as long as the worktree:
+
+- `CEKERNEL_KEEP_WORKTREE=true cleanup-worktree.sh` (the escalation
+  cleanup) keeps it. A cleanup that removes the worktree removes it too.
+- `orchctl gc` keeps it, and the worker log with it, under the rule it
+  uses for resume records (#737): they are removed only when the
+  session's repo root is the repository gc runs in and that repository
+  has no `.worktrees/issue/<issue>-*`. A session whose Orchestrator has
+  ended keeps its directory, marked with `orchestrator.reaped`, until
+  then. Run gc from another repository, or outside one, and it keeps
+  them.
+- The cleanup in step 5 runs under the resumed Worker's session, so it
+  does not reach the file of the session that escalated: the next
+  `orchctl gc` removes it.
 
 **2. Resolve the permission.** Either allow the tool call in the settings
 the Worker session loads (the target repository's

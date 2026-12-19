@@ -1651,3 +1651,136 @@ run_gc_in() {
   run_gc_in_repo
   assert_not_exists "session dir removed by the next gc" "$IPC"
 }
+
+# ── gc: the full text of a blocked cause lives as long as the worktree (#792) ──
+# watch.sh writes worker-<N>.blocked-cause; the blocked handler's cleanup
+# then deletes the state record and keeps the worktree. The human who
+# resumes the Worker reads the file and the worker log, so gc keeps both
+# under the same rule as the resume records above: released only when
+# the session's repo root is this gc's repo and no .worktrees/issue/{N}-*
+# exists. There is no state record to look at.
+
+# make_blocked_cause_session <session-dir> <issue> [repo-root]
+# A session whose orchestrator token is not listed (dead), after the
+# blocked handler's cleanup: no state record, the cause file and the log.
+make_blocked_cause_session() {
+  local sdir="$1" issue="$2" root="${3:-}"
+  mkdir -p "${sdir}/logs"
+  echo "$SESSION_TOKEN" > "${sdir}/orchestrator.claude-session-id"
+  echo "1711000000" > "${sdir}/orchestrator.spawned"
+  [[ -n "$root" ]] && echo "$root" > "${sdir}/orchestrator.repo-root"
+  echo "needs: approve Bash: make deploy" > "${sdir}/worker-${issue}.blocked-cause"
+  echo "WORKER_BLOCKED_CAUSE" > "${sdir}/logs/worker-${issue}.log"
+}
+
+@test "gc keeps the blocked cause and the worker log while the issue worktree exists" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  mock_bin gh 'echo OPEN'
+
+  run_gc_in "$GC_REPO"
+  assert_eq "gc exit 0" "0" "$status"
+  assert_eq "blocked cause kept" "needs: approve Bash: make deploy" \
+    "$(cat "${IPC}/worker-10.blocked-cause")"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+  assert_not_exists "orchestrator token removed" "${IPC}/orchestrator.claude-session-id"
+  assert_eq "marker records the session's repo root" "repo_root=${GC_ROOT}" \
+    "$(grep '^repo_root=' "${IPC}/orchestrator.reaped")"
+
+  run_gc_in "$GC_REPO"
+  assert_file_exists "blocked cause kept by the next gc" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept by the next gc" "${IPC}/logs/worker-10.log"
+  assert_file_exists "marker kept by the next gc" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc removes the blocked cause and the worker log once no worktree exists" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  mock_bin gh 'echo OPEN'
+  run_gc_in "$GC_REPO"
+  assert_file_exists "blocked cause kept while the worktree exists" "${IPC}/worker-10.blocked-cause"
+
+  git -C "$GC_REPO" worktree remove --force "${GC_REPO}/.worktrees/issue/10-x"
+  run_gc_in "$GC_REPO"
+  assert_eq "gc exit 0" "0" "$status"
+  assert_not_exists "session dir removed (cause, log and marker gone)" "$IPC"
+}
+
+@test "gc keeps the blocked cause while its orchestrator is alive" {
+  mock_claude
+  make_gc_repo
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$SESSION_TOKEN" background /repo 1700000000000 busy)]"
+
+  run_gc_in "$GC_REPO"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+  assert_not_exists "no reaped marker for a live session" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc keeps the blocked cause of a session that belongs to another repo" {
+  mock_claude
+  make_gc_repo
+  make_blocked_cause_session "$IPC" 10 "/another/repo"
+
+  run_gc_in "$GC_REPO"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+  assert_file_exists "marker kept" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc keeps the blocked cause when run outside a git repo" {
+  mock_claude
+  make_blocked_cause_session "$IPC" 10 "/some/repo"
+
+  run bash "$ORCHCTL" gc
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "worker log kept" "${IPC}/logs/worker-10.log"
+}
+
+@test "gc keeps a blocked cause next to a resume record it releases" {
+  # Issue 10 is blocked and its worktree exists; issue 11 was suspended
+  # and its worktree is gone. Only issue 11 is released.
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  echo "$GC_SUSPENDED_LINE" > "${IPC}/worker-11.state"
+  mock_bin gh 'echo OPEN'
+
+  run_gc_in "$GC_REPO"
+  assert_not_exists "the released record is gone" "${IPC}/worker-11.state"
+  assert_file_exists "blocked cause kept" "${IPC}/worker-10.blocked-cause"
+  assert_file_exists "marker kept for the blocked cause" "${IPC}/orchestrator.reaped"
+}
+
+@test "gc --dry-run reports a releasable blocked cause without removing it" {
+  mock_claude
+  make_gc_repo
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+
+  run_gc_in "$GC_REPO" --dry-run
+  assert_file_exists "blocked cause still present" "${IPC}/worker-10.blocked-cause"
+  assert_not_exists "no marker written" "${IPC}/orchestrator.reaped"
+  assert_match "reports the cause" "would remove orphan IPC file: .*worker-10.blocked-cause" "$output"
+  assert_match "reports the log" "would remove orphan log: .*worker-10.log" "$output"
+  assert_match "reports the marker" "would remove reaped marker: .*orchestrator.reaped" "$output"
+}
+
+@test "gc --dry-run does not report a blocked cause the same run would keep" {
+  mock_claude
+  make_gc_repo
+  git -C "$GC_REPO" worktree add -q -b issue/10-x "${GC_REPO}/.worktrees/issue/10-x" HEAD
+  make_blocked_cause_session "$IPC" 10 "$GC_ROOT"
+  mock_bin gh 'echo OPEN'
+
+  run_gc_in "$GC_REPO" --dry-run
+  assert_not_match "the kept cause is not reported" "worker-10.blocked-cause" "$output"
+  assert_not_match "the kept log is not reported" "worker-10.log" "$output"
+  assert_not_match "the marker is not reported for removal" "would remove reaped marker" "$output"
+}
