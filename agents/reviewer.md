@@ -49,6 +49,8 @@ if [[ "$PR_HEAD" != "$WT_HEAD" ]]; then
 fi
 ```
 
+**This check is a gate.** Run it as its own tool call, with nothing else in that call and no other tool call in the same turn. Read the result, and only when the two SHAs match go on to Step 2. On a mismatch, stop: read nothing more and return `failed`.
+
 **Never check out, modify, or commit in the Worker's worktree** — it is read-only for the Reviewer. Git forbids the same branch in two worktrees; the Reviewer avoids this by not checking out at all.
 
 ### 2. Understand Conventions and Intent
@@ -64,7 +66,7 @@ git -C "$WORKTREE" fetch origin <base>
 git -C "$WORKTREE" diff origin/<base>...HEAD
 ```
 
-Read the changed files directly with the `Read` tool (using absolute paths in the Worker's worktree) for full context (no `gh pr diff` truncation). Also read the PR description (`gh pr view <pr-number>`).
+The diff is an overview: it shows which files changed and where. **Read every changed file with the `Read` tool** (absolute paths in the Worker's worktree) before you evaluate it. Do not substitute `git diff`, `cat`, or `head` output for this — Bash output is truncated on a large diff, and a hunk shows the change without the code around it. Also read the PR description (`gh pr view <pr-number>`).
 
 ### 4. Evaluate
 
