@@ -51,7 +51,7 @@ Auto-generated or derived. Not intended for user configuration.
 | `CEKERNEL_AGENT_ORCHESTRATOR` | `orchestrator` | `orchestrator-launch.md` -> `spawn-orchestrator.sh` | Orchestrator agent name passed to `claude --agent`. `cekernel:orchestrator` in plugin mode (ADR-0009) |
 | `CEKERNEL_AGENT_WORKER` | `worker` | `orchestrator-launch.md` -> `spawn.sh` | Worker agent name. `cekernel:worker` in plugin mode (ADR-0009) |
 | `CEKERNEL_AGENT_REVIEWER` | Set at launch (`reviewer`) | `orchestrator-launch.md` -> `orchestrator.md` | Reviewer subagent type. `cekernel:reviewer` in plugin mode (ADR-0009) |
-| `CEKERNEL_BARE_FLAGS` | Built by `bare_mode_prepare` | `bare-mode.sh` -> `bg-session.sh`, `spawn-orchestrator.sh` | Shell array (not exported) of the flags every `claude --bg` spawn receives (`--bare`, `--plugin-dir`, `--settings`, `--fallback-model`) |
+| `CEKERNEL_BARE_FLAGS` | Built by `bare_mode_prepare` | `bare-mode.sh` -> `bg-session.sh`, `spawn-orchestrator.sh` | Shell array (not exported) of the flags passed to `claude --bg` spawns. Always holds `--plugin-dir`. The rest are conditional: `--bare` when a bare-compatible auth path exists (ADR-0016 Amendment 1), `--add-dir` when a context directory is given, `--settings` when `CEKERNEL_CLAUDE_SETTINGS` is set or `bare_mode_add_env` delivers session env, `--fallback-model` when `CEKERNEL_FALLBACK_MODEL` is set |
 | `CEKERNEL_IPC_BASE` | `${CEKERNEL_VAR_DIR}/ipc` | `orchctl.sh` | Directory that holds the per-session IPC directories `orchctl.sh` scans. `session-id.sh` does not read it |
 | `CEKERNEL_LAUNCHD_DIR` | `~/Library/LaunchAgents` | `cron-backends/launchd.sh`, `at-backends/launchd.sh` | Directory the launchd backends write plist files to. The test suite points it at a temporary directory |
 | `CEKERNEL_MIN_RUNTIME` | `300` | — | **Deprecated** (ADR-0023): read by nothing since automatic preemption was retired; removal is left to the next major version |
@@ -60,7 +60,7 @@ Auto-generated or derived. Not intended for user configuration.
 
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
-| `CEKERNEL_ENV` | `default` | `load-env.sh` | Select which env profile to load. `spawn.sh` and `spawn-orchestrator.sh` hand it to the sessions they spawn |
+| `CEKERNEL_ENV` | `default` | `load-env.sh`, `verify-env.sh` | Select which env profile to load. `spawn.sh` and `spawn-orchestrator.sh` hand it to the sessions they spawn; `verify-env.sh` fails when it is unset |
 
 ## Not Catalogued
 
