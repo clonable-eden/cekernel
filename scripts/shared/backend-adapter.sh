@@ -9,7 +9,7 @@
 # Environment:
 #   CEKERNEL_BACKEND — Backend to use (default: headless)
 #
-# External API (6 functions, provided by backends — ADR-0005 Amendment 1,
+# External API (7 functions, provided by backends — ADR-0005 Amendment 1,
 # ADR-0016 Phase 5):
 #   backend_available       — Check if backend is usable
 #   backend_spawn_worker    — Start a Worker process (issue, type, worktree, prompt, agent-name)
@@ -22,6 +22,10 @@
 #                             (alive|blocked|stale-blocked|done|stopped|
 #                             not-listed|query-failed|unknown-value|
 #                             missing)
+#   backend_worker_blocked_cause — Echo, on one line, what a blocked
+#                             Worker is waiting for (issue); exit 1 with
+#                             no output when unknown. Readable only
+#                             before the session is stopped (#776)
 #   backend_kill_worker     — Terminate a Worker (issue): session stop +
 #                             visualization cleanup on terminal backends
 #

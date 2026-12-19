@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+bats_require_minimum_version 1.5.0
 # watch.bats — v2 contract tests for scripts/orchestrator/watch.sh
 #
 # Under --bg delegation (ADR-0016 Phase 1) watch.sh supervises headless
@@ -613,6 +614,90 @@ teardown() {
   assert_match "result is error (escalation)" '"result":"error"' "$output"
   assert_match "state is not TERMINATED (slot still held)" "^RUNNING:" \
     "$(cat "${CEKERNEL_IPC_DIR}/worker-712.state")"
+}
+
+# ── blocked: record what the session was waiting for (#776) ──
+# The pending tool call is readable only while the session is blocked:
+# `claude stop` clears it. watch.sh reads it before the stop and keeps it
+# in the result, the state record and the worker log.
+
+@test "watch records the pending tool call of a blocked session" {
+  worker_state_write 720 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-720.worker"
+  local blocked
+  blocked="[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_enqueue_agents "$blocked"
+  mock_claude_enqueue_agents "$blocked"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
+  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 720
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  local detail
+  detail=$(echo "$output" | jq -r '.detail')
+  assert_match "detail names waitingFor" "waitingFor: permission prompt" "$detail"
+  assert_match "detail names the pending tool call" "needs: approve Bash: make deploy" "$detail"
+  assert_match "the state record keeps the cause" "needs: approve Bash: make deploy" \
+    "$(cat "${CEKERNEL_IPC_DIR}/worker-720.state")"
+  assert_match "the worker log keeps the cause" \
+    "WORKER_BLOCKED_CAUSE .*needs: approve Bash: make deploy" \
+    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-720.log")"
+}
+
+@test "watch emits valid JSON when the pending command has quotes and newlines" {
+  worker_state_write 721 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-721.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
+  mock_claude_job_needs "$TOKEN" "approve Bash: python3 - <<'EOF'
+open(\"Makefile\", \"w\")
+EOF"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 721
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_eq "one result line" "1" "${#lines[@]}"
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  assert_match "detail keeps the command" 'open\("Makefile", "w"\)' \
+    "$(echo "$output" | jq -r '.detail')"
+  assert_eq "the state record is one line" "1" \
+    "$(wc -l < "${CEKERNEL_IPC_DIR}/worker-721.state" | tr -d ' ')"
+}
+
+@test "watch reports and logs the cause even when the blocked session survives the stop" {
+  worker_state_write 722 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-722.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  mock_claude_job_needs "$TOKEN" "approve Bash: make deploy"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 722
+  assert_eq "result is error (escalation)" "error" "$(echo "$output" | jq -r '.result')"
+  assert_match "the worker log keeps the cause" \
+    "WORKER_BLOCKED_CAUSE .*needs: approve Bash: make deploy" \
+    "$(cat "${CEKERNEL_IPC_DIR}/logs/worker-722.log")"
+  assert_match "the error detail names the cause" "needs: approve Bash: make deploy" \
+    "$(echo "$output" | jq -r '.detail')"
+}
+
+@test "watch still reports blocked when the cause cannot be read" {
+  worker_state_write 723 RUNNING "phase1:implement"
+  echo "$TOKEN" > "${CEKERNEL_IPC_DIR}/handle-723.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 blocked)]"
+  # No job state file, and the roster no longer shows waitingFor
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$TOKEN" background /tmp/wt 1700000000000 stopped)]"
+  export CLAUDE_CONFIG_DIR="${BATS_TEST_TMPDIR}/no-such-config"
+
+  run --separate-stderr bash "$WATCH_SCRIPT" 723
+  assert_eq "watch exits non-zero" "1" "$status"
+  assert_eq "result is blocked" "blocked" "$(echo "$output" | jq -r '.result')"
+  assert_match "detail says the cause is unknown" "cause not available" \
+    "$(echo "$output" | jq -r '.detail')"
 }
 
 # ── ADR-0025 item 5: --chunk flag, parent liveness, signal cleanup ──

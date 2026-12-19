@@ -88,6 +88,11 @@ backend_worker_status() {
   bg_session_status "$@"
 }
 
+# backend_worker_blocked_cause <issue> [type]
+backend_worker_blocked_cause() {
+  bg_session_blocked_cause "$@"
+}
+
 # backend_worker_alive <issue> [type]
 # Session-state liveness: pane close is a detach, never worker death.
 backend_worker_alive() {

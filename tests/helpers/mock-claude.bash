@@ -101,6 +101,17 @@
 #     value ("-" or omitted → field absent) — the third verdict input
 #     (ADR-0018 Amendment 1, #673).
 #
+#   mock_claude_job_needs <sessionId> <needs>
+#     Writes the job state file of a session that is waiting on a
+#     permission dialog: `<config-dir>/jobs/<short-id>/state.json` with
+#     `"needs": "<needs>"` (observed v2.1.346, 2026-12-19, #776: e.g.
+#     `approve Bash: <command>`; the field holds a value only while the
+#     session is blocked). Exports CLAUDE_CONFIG_DIR so that the code
+#     under test reads the mock's config dir instead of the real
+#     `~/.claude`. A later `claude stop <short-id>` rewrites the file
+#     with `"needs": null`, as the real CLI does — the pending tool call
+#     can only be read before the session is stopped.
+#
 #   mock_claude_fail_bg
 #     Makes every subsequent `claude --bg` call fail the way an untrusted
 #     workspace does (verified v2.1.317, docs/claude-code-constraints.md):
@@ -126,13 +137,16 @@
 #                 only when TMPDIR is set — lets tests see temp files the
 #                 caller created before invoking claude (#758)
 #   stop.log      one line per `stop <id>` call: the <id> argument
+#   config/       CLAUDE_CONFIG_DIR, created by mock_claude_job_needs:
+#                 jobs/<short-id>/state.json
 #
 # Shim behavior:
 #   claude ... --bg ...    → prints `backgrounded · <short-id>`, records argv
 #   claude agents --json   → replays the enqueued response sequence
 #   claude stop <id>       → appends <id> to stop.log (the real CLI
 #                            accepts only the short 8-char job ID — #621;
-#                            claude-bg.sh truncates before calling)
+#                            claude-bg.sh truncates before calling) and
+#                            clears `needs` in that job's state file
 #   anything else          → diagnostic on stderr, exit 1 (Rule of Repair:
 #                            argv shapes the mock does not model must fail
 #                            noisily, never pass silently)
@@ -169,6 +183,10 @@ if [[ "${1:-}" == "agents" ]]; then
   fi
 elif [[ "${1:-}" == "stop" ]]; then
   echo "${2:?mock-claude: stop requires an id}" >> "$STATE_DIR/stop.log"
+  if [[ -f "$STATE_DIR/config/jobs/$2/state.json" ]]; then
+    echo '{"state":"stopped","detail":"stopped","tempo":"idle","needs":null}' \
+      > "$STATE_DIR/config/jobs/$2/state.json"
+  fi
 else
   for arg in "$@"; do
     if [[ "$arg" == "--bg" ]]; then
@@ -259,6 +277,17 @@ mock_claude_agent_record_pair() {
   [[ "$state" != "-" ]] && fields="${fields},\"state\":\"${state}\""
   [[ "$waiting_for" != "-" ]] && fields="${fields},\"waitingFor\":\"${waiting_for}\""
   printf '{%s}' "$fields"
+}
+
+mock_claude_job_needs() {
+  local session_id="${1:?Usage: mock_claude_job_needs <sessionId> <needs>}"
+  local needs="${2:?missing <needs>}"
+  export CLAUDE_CONFIG_DIR="${MOCK_CLAUDE_STATE_DIR:?call mock_claude first}/config"
+  local job_dir="${CLAUDE_CONFIG_DIR}/jobs/${session_id:0:8}"
+  mkdir -p "$job_dir"
+  jq -cn --arg needs "$needs" \
+    '{state: "working", detail: "mock", tempo: "blocked", needs: $needs}' \
+    > "${job_dir}/state.json"
 }
 
 mock_claude_fail_bg() {

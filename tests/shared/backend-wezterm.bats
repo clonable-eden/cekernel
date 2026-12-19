@@ -266,6 +266,16 @@ enqueue_spawn_capture() {
   assert_eq "state" "blocked" "$output"
 }
 
+@test "backend_worker_blocked_cause echoes what the blocked session waits for" {
+  echo "$FULL_UUID" > "${CEKERNEL_IPC_DIR}/handle-500.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$FULL_UUID" background "$WORKTREE_REAL" 1700000000000 blocked)]"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  run backend_worker_blocked_cause 500
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+}
+
 # ── termination: claude stop + visualization cleanup ──
 
 @test "backend_kill_worker stops the session AND closes the window" {

@@ -24,7 +24,10 @@
 #   1. State file polling (primary, up to STATE_POLL_INTERVAL latency)
 #   2. Process crash detection (backend verdict, ADR-0018);
 #      blocked sessions (permission-dialog stall) are surfaced as a
-#      distinct "blocked" result (ADR-0016)
+#      distinct "blocked" result (ADR-0016). What the session was
+#      waiting for (waitingFor, pending tool call) is read before the
+#      session is stopped and kept in the result detail, the state
+#      record and the worker log (WORKER_BLOCKED_CAUSE) (#776)
 #
 # Chunk-based foreground model (#630):
 #   The Bash tool has a 600s hard timeout. watch.sh self-limits each
@@ -208,11 +211,20 @@ watch_one() {
             # If it survives (or cannot be verified), hold the slot and
             # escalate — non-TERMINATED must mean "may still run"
             # (ADR-0020 slot accounting).
+            # Read the cause first (#776): what the session waits for is
+            # gone once it is stopped. The log keeps it even when the
+            # stop fails, and after cleanup deletes the state file.
+            local blocked_cause
+            blocked_cause=$(backend_worker_blocked_cause "$issue" 2>/dev/null) || true
+            [[ -n "$blocked_cause" ]] || blocked_cause="cause not available"
+            log_event "$issue" "WORKER_BLOCKED_CAUSE" "issue=#${issue} ${blocked_cause}"
             local stop_result
             stop_result=$(backend_stop_confirm "$issue" worker)
             parent_alive || exit 0
             if [[ "$stop_result" != "stopped" ]]; then
-              result="{\"issue\":${issue},\"result\":\"error\",\"detail\":\"blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone\"}"
+              result=$(jq -cn --argjson issue "$issue" \
+                --arg detail "blocked Worker session could not be stopped (${stop_result}) — it may still be running, do not clean up on this result alone (cause: ${blocked_cause})" \
+                '{issue: $issue, result: "error", detail: $detail}')
               echo "Error: issue #${issue} blocked session could not be stopped (${stop_result}) — escalating." >&2
               log_event "$issue" "WORKER_BLOCKED_STOP_FAILED" "issue=#${issue} stop=${stop_result}"
               break
@@ -229,8 +241,10 @@ watch_one() {
             fi
             # ADR-0020: write TERMINATED for blocked (terminal by policy)
             parent_alive || exit 0
-            worker_state_write "$issue" TERMINATED "blocked:Worker session is waiting on a permission dialog"
-            result="{\"issue\":${issue},\"result\":\"blocked\",\"detail\":\"Worker session is waiting on a permission dialog\"}"
+            local blocked_detail="Worker session is waiting on a permission dialog (${blocked_cause})"
+            worker_state_write "$issue" TERMINATED "blocked:${blocked_detail}"
+            result=$(jq -cn --argjson issue "$issue" --arg detail "$blocked_detail" \
+              '{issue: $issue, result: "blocked", detail: $detail}')
             echo "Error: issue #${issue} Worker session is blocked (permission dialog)." >&2
             log_event "$issue" "WORKER_BLOCKED" "issue=#${issue} state=${state}"
             break

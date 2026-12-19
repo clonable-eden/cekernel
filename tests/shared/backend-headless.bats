@@ -314,6 +314,22 @@ assert_spawn_err_seen_by_claude() {
 
 # ── status: ADR-0018 verdict vocabulary (blocked surfacing, ADR-0016) ──
 
+@test "backend_worker_blocked_cause echoes what the blocked session waits for" {
+  echo "$FULL_UUID" > "${CEKERNEL_IPC_DIR}/handle-500.worker"
+  mock_claude_enqueue_agents \
+    "[$(mock_claude_agent_record "$FULL_UUID" background "$WORKTREE_REAL" 1700000000000 blocked)]"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  run backend_worker_blocked_cause 500
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+}
+
+@test "backend_worker_blocked_cause fails with no output for a non-existent handle" {
+  run backend_worker_blocked_cause 99999
+  assert_eq "exit status" "1" "$status"
+  assert_eq "no output" "" "$output"
+}
+
 @test "backend_worker_status echoes the alive verdict for a busy session" {
   echo "$FULL_UUID" > "${CEKERNEL_IPC_DIR}/handle-500.worker"
   mock_claude_enqueue_agents \

@@ -52,6 +52,15 @@
 # Sessions and tests/helpers/mock-claude.bash (STALENESS COUPLING: update
 # all three in the same PR).
 #
+# ── Job state file (v2.1.346, 2026-12-19, #776) ──
+# `agents --json` says only THAT a session waits (`waitingFor:
+# "permission prompt"`). WHAT it waits for is in the daemon's job state
+# file, `<config-dir>/jobs/<short-id>/state.json`, field `needs` (e.g.
+# `approve Bash: <command>`). The field holds a value only while the
+# session is blocked: `claude stop` resets it to null. `claude --help`
+# does not describe the file, so it is read here only, and only as
+# optional evidence — no verdict depends on it.
+#
 # ── Report contract (ADR-0018) ──
 # Verdict functions echo a token and exit with a matching code. The three
 # non-verdict reports are NEVER coerced into alive/dead — degradation
@@ -99,6 +108,15 @@
 #       alive (done, stopped, not-listed). Non-verdict reports propagate
 #       unchanged (exit 4 / 5) — callers with a degradation policy must
 #       branch on them instead of `if`-coercing.
+#
+#   claude_bg_blocked_cause <token>
+#     — Echo, on one line, what a blocked session is waiting for:
+#       `waitingFor: <agents --json waitingFor>; needs: <job state needs>`.
+#       A part that cannot be read is left out; newlines inside a value
+#       are written as a literal `\n`. Exit 1 with no output when neither
+#       part is known. Call it BEFORE claude_bg_stop — the stop clears
+#       both. The line is free text for humans (logs, escalation
+#       comments), not a contract to parse.
 #
 #   claude_bg_spawn <cwd> [claude-args...]
 #     — Invoke `claude --bg <claude-args...>` in <cwd> with the nested-
@@ -254,6 +272,33 @@ claude_bg_token_alive() {
     3) return 1 ;;      # not-listed — verifiably not alive
     *) return "$rc" ;;  # query-failed / unknown-value — never coerced
   esac
+}
+
+# claude_bg_blocked_cause <token>
+claude_bg_blocked_cause() {
+  local token="${1:?Usage: claude_bg_blocked_cause <token>}"
+  local one_line='gsub("\r?\n"; "\\n") | gsub("\t"; " ")'
+
+  local json waiting_for=""
+  if json=$(claude_bg_agents_json); then
+    waiting_for=$(printf '%s\n' "$json" | jq -r --arg p "$token" \
+      "[.[] | select(.sessionId | startswith(\$p))][0].waitingFor // \"\" | ${one_line}" \
+      2>/dev/null) || waiting_for=""
+  fi
+
+  # The job directory is named after the short ID (first 8 hex chars of
+  # the sessionId — the same token `claude stop` takes).
+  local job_state="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/jobs/${token:0:8}/state.json"
+  local needs=""
+  if [[ -f "$job_state" ]]; then
+    needs=$(jq -r ".needs // \"\" | ${one_line}" "$job_state" 2>/dev/null) || needs=""
+  fi
+
+  local cause=""
+  [[ -n "$waiting_for" ]] && cause="waitingFor: ${waiting_for}"
+  [[ -n "$needs" ]] && cause="${cause:+${cause}; }needs: ${needs}"
+  [[ -n "$cause" ]] || return 1
+  printf '%s\n' "$cause"
 }
 
 # claude_bg_spawn <cwd> [claude-args...]

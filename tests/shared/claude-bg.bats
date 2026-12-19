@@ -438,3 +438,71 @@ enqueue_pair() {
   assert_eq "exit status" "0" "$status"
   assert_eq "final state" "done" "$output"
 }
+
+# ── claude_bg_blocked_cause: what a blocked session is waiting for (#776) ──
+# `needs` lives in the job state file and only while the session is
+# blocked, so the cause must be read before the session is stopped.
+
+@test "blocked_cause: reports waitingFor and the pending tool call" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+}
+
+@test "blocked_cause: resolves the job state from a short-ID token" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  run claude_bg_blocked_cause "aaaa1111"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt; needs: approve Bash: make deploy" "$output"
+}
+
+@test "blocked_cause: a multi-line command stays on one line" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: python3 - <<'EOF'
+print(\"x\")
+EOF"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "one line" "1" "${#lines[@]}"
+  assert_eq "cause" \
+    "waitingFor: permission prompt; needs: approve Bash: python3 - <<'EOF'\\nprint(\"x\")\\nEOF" \
+    "$output"
+}
+
+@test "blocked_cause: reports waitingFor alone when there is no job state file" {
+  enqueue_pair waiting blocked "permission prompt"
+  export CLAUDE_CONFIG_DIR="${BATS_TEST_TMPDIR}/no-such-config"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt" "$output"
+}
+
+@test "blocked_cause: reports needs alone when the agents query fails" {
+  mock_claude_fail_agents
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "needs: approve Bash: make deploy" "$output"
+}
+
+@test "blocked_cause: an unreadable job state file does not hide waitingFor" {
+  enqueue_pair waiting blocked "permission prompt"
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  echo "not-json" > "${CLAUDE_CONFIG_DIR}/jobs/aaaa1111/state.json"
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "0" "$status"
+  assert_eq "cause" "waitingFor: permission prompt" "$output"
+}
+
+@test "blocked_cause: exits 1 with no output when nothing is known" {
+  # A stopped session: no waitingFor in the roster, needs cleared
+  enqueue_pair idle stopped
+  mock_claude_job_needs "$FULL_UUID" "approve Bash: make deploy"
+  claude stop aaaa1111
+  run claude_bg_blocked_cause "$FULL_UUID"
+  assert_eq "exit status" "1" "$status"
+  assert_eq "no output" "" "$output"
+}
