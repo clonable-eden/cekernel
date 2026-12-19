@@ -415,11 +415,7 @@ transcript_locate_reviewer() {
   # Strategy 2: scan the subagent dirs of one project
   if [[ "$any_found" -eq 0 ]]; then
     if [[ -z "$project_slug" ]]; then
-      local common_dir
-      if common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-        # Claude Code maps every non-alphanumeric character to "-"
-        project_slug=$(cd "$(dirname "$common_dir")" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')
-      fi
+      project_slug=$(_transcript_current_repo_slug) || true
     fi
     if [[ -n "$project_slug" && -d "${projects_dir}/${project_slug}" ]]; then
       while IFS= read -r -d '' dir; do
